@@ -1537,8 +1537,9 @@ JSValue js_std_await(JSContext *ctx, JSValue obj);
 ```
 
 When `obj` is a promise, runs jobs, timers and I/O until it settles, and
-returns its value or throws its rejection reason. Returns other values
-as is. Takes ownership of `obj`.
+returns its value or throws its rejection reason. An uncatchable exception
+in a job ends the wait and is thrown instead. Returns other values as is.
+Takes ownership of `obj`.
 
 ### js_std_dump_error
 
