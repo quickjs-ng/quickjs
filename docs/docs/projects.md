@@ -118,3 +118,7 @@ DuckDB extension by Query.Farm that embeds QuickJS-NG, allowing JavaScript to be
 ## [quickjs-wasi](https://github.com/vercel-labs/quickjs-wasi)
 
 Snapshotable JavaScript runtime that runs QuickJS-NG compiled to WebAssembly (WASI). Can snapshot the entire VM state, including pending promises, and restore it in a fresh WASM instance. Works in Node.js, browsers, and other WebAssembly hosts.
+
+## [QuickJSEngine](https://github.com/sergey-kuzminov/QuickJSEngine)
+
+This is a lightweight JavaScript engine for Qt, designed as an alternative to QJSEngine for console applications or widget-based (QtWidgets) applications that do not use the QtQml library.
