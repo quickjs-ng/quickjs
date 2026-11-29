@@ -2836,6 +2836,25 @@ static void regexp_class_strings_bytecode(void)
     }
 }
 
+#if defined(QJS_ENABLE_UBSAN) && defined(QJS_ENABLE_REF_COUNT_SATURATION)
+static void ref_count_saturation(void)
+{
+    // new_runtime() would abort on the pinned atom in Debug.
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSAtom atom = JS_NewAtom(ctx, "ref_count_saturation");
+    for (int i = 0; i < INT_MAX; i++)
+        JS_DupAtom(ctx, atom);
+    for (int i = 0; i < INT_MAX; i++)
+        JS_FreeAtom(ctx, atom);
+    const char *s = JS_AtomToCString(ctx, atom);
+    assert(s && !strcmp(s, "ref_count_saturation"));
+    JS_FreeCString(ctx, s);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+#endif
+
 int main(void)
 {
     cfunctions();
@@ -2891,5 +2910,8 @@ int main(void)
     string_hash_8_and_16_bits();
     random_bytes();
     regexp_class_strings_bytecode();
+#if defined(QJS_ENABLE_UBSAN) && defined(QJS_ENABLE_REF_COUNT_SATURATION)
+    ref_count_saturation();
+#endif
     return 0;
 }
