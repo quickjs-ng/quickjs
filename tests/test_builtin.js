@@ -156,6 +156,20 @@ function test_function()
     g = constructor1.bind(null, 1);
     r = new g();
     assert(r.x, 1);
+
+    // a callable proxy stays callable after revoke, so toString works
+    var native = "function () {\n    [native code]\n}";
+    g = Proxy.revocable(function f() {}, {});
+    g.revoke();
+    assert(Function.prototype.toString.call(g.proxy), native);
+    // and it does not read "name" through the proxy
+    var keys = [];
+    g = new Proxy(function f() {}, {
+        get(t, k) { keys.push(k); return Reflect.get(t, k); }
+    });
+    assert(Function.prototype.toString.call(g), native);
+    assert(keys.length, 0);
+    assertThrows(TypeError, () => Function.prototype.toString.call(new Proxy({}, {})));
 }
 
 function test()
@@ -710,6 +724,13 @@ function test_typed_array()
     Object.defineProperty(ArrayBuffer, Symbol.species, desc); // restore
     assert(ex instanceof TypeError);
     assert("ArrayBuffer is detached", ex.message);
+
+    // https://github.com/quickjs-ng/quickjs/issues/1729
+    var buffer = new ArrayBuffer(8, {maxByteLength: 16});
+    assertThrows(RangeError, () => buffer.transfer(17));
+    assertThrows(RangeError, () => buffer.transfer(Number.MAX_SAFE_INTEGER));
+    assert(buffer.detached, false);
+    assert(buffer.byteLength, 8);
 
     var buffer = new ArrayBuffer(2);
     var ta = new Uint16Array(buffer);
