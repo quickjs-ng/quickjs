@@ -2215,6 +2215,129 @@ void add_intrinsic_bigint(void)
     JS_FreeRuntime(rt);
 }
 
+static void bigint_bytes_check(JSContext *ctx, const char *literal,
+                               const uint8_t *bytes, size_t len)
+{
+    JSValue expected, val, ret;
+    uint8_t *out;
+    size_t out_len;
+
+    expected = eval(ctx, literal);
+    assert(JS_IsBigInt(expected));
+    val = JS_NewBigIntFromBytes(ctx, bytes, len);
+    assert(!JS_IsException(val));
+    assert(JS_IsBigInt(val));
+    assert(JS_IsStrictEqual(ctx, val, expected));
+    // round trip through the minimal encoding
+    out = JS_ToBigIntBytes(ctx, &out_len, val);
+    assert(out);
+    ret = JS_NewBigIntFromBytes(ctx, out, out_len);
+    assert(JS_IsStrictEqual(ctx, ret, expected));
+    js_free(ctx, out);
+    JS_FreeValue(ctx, ret);
+    JS_FreeValue(ctx, val);
+    JS_FreeValue(ctx, expected);
+}
+
+static void bigint_to_bytes_check(JSContext *ctx, const char *literal,
+                                  const uint8_t *bytes, size_t len)
+{
+    JSValue val;
+    uint8_t *out;
+    size_t out_len;
+
+    val = eval(ctx, literal);
+    out = JS_ToBigIntBytes(ctx, &out_len, val);
+    assert(out);
+    assert(out_len == len);
+    assert(len == 0 || !memcmp(out, bytes, len));
+    js_free(ctx, out);
+    JS_FreeValue(ctx, val);
+}
+
+void bigint_bytes(void)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    uint8_t *big;
+    size_t big_len;
+    JSValue val;
+
+    // minimal encodings
+    bigint_to_bytes_check(ctx, "0n", NULL, 0);
+    bigint_to_bytes_check(ctx, "1n", (const uint8_t[]){0x01}, 1);
+    bigint_to_bytes_check(ctx, "-1n", (const uint8_t[]){0xff}, 1);
+    bigint_to_bytes_check(ctx, "127n", (const uint8_t[]){0x7f}, 1);
+    bigint_to_bytes_check(ctx, "128n", (const uint8_t[]){0x80, 0x00}, 2);
+    bigint_to_bytes_check(ctx, "-128n", (const uint8_t[]){0x80}, 1);
+    bigint_to_bytes_check(ctx, "-129n", (const uint8_t[]){0x7f, 0xff}, 2);
+    bigint_to_bytes_check(ctx, "0x80000000n",
+                          (const uint8_t[]){0x00, 0x00, 0x00, 0x80, 0x00}, 5);
+    bigint_to_bytes_check(ctx, "-(2n ** 63n)",
+                          (const uint8_t[]){0, 0, 0, 0, 0, 0, 0, 0x80}, 8);
+    bigint_to_bytes_check(ctx, "2n ** 64n",
+                          (const uint8_t[]){0, 0, 0, 0, 0, 0, 0, 0, 0x01}, 9);
+    bigint_to_bytes_check(ctx, "true", (const uint8_t[]){0x01}, 1);
+    bigint_to_bytes_check(ctx, "'-2'", (const uint8_t[]){0xfe}, 1);
+
+    // decoding, including non-minimal encodings
+    bigint_bytes_check(ctx, "0n", NULL, 0);
+    bigint_bytes_check(ctx, "0n", (const uint8_t[]){0x00, 0x00, 0x00}, 3);
+    bigint_bytes_check(ctx, "-1n", (const uint8_t[]){0xff, 0xff, 0xff, 0xff, 0xff}, 5);
+    bigint_bytes_check(ctx, "1n", (const uint8_t[]){0x01, 0, 0, 0, 0, 0, 0, 0, 0}, 9);
+    bigint_bytes_check(ctx, "255n", (const uint8_t[]){0xff, 0x00}, 2);
+    bigint_bytes_check(ctx, "-256n", (const uint8_t[]){0x00, 0xff}, 2);
+    bigint_bytes_check(ctx, "0x7fffffffn", (const uint8_t[]){0xff, 0xff, 0xff, 0x7f}, 4);
+    bigint_bytes_check(ctx, "-0x80000000n", (const uint8_t[]){0x00, 0x00, 0x00, 0x80}, 4);
+    bigint_bytes_check(ctx, "0x80000000n", (const uint8_t[]){0x00, 0x00, 0x00, 0x80, 0x00}, 5);
+    bigint_bytes_check(ctx, "2n ** 70n", (const uint8_t[]){0, 0, 0, 0, 0, 0, 0, 0, 0x40}, 9);
+    bigint_bytes_check(ctx, "-(2n ** 70n)", (const uint8_t[]){0, 0, 0, 0, 0, 0, 0, 0, 0xc0}, 9);
+    bigint_bytes_check(ctx, "2n ** 70n", (const uint8_t[]){0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0}, 13);
+
+    // large values round trip
+    val = eval(ctx, "-(3n ** 5000n)");
+    big = JS_ToBigIntBytes(ctx, &big_len, val);
+    assert(big);
+    {
+        JSValue ret = JS_NewBigIntFromBytes(ctx, big, big_len);
+        assert(JS_IsStrictEqual(ctx, ret, val));
+        JS_FreeValue(ctx, ret);
+    }
+    js_free(ctx, big);
+    JS_FreeValue(ctx, val);
+
+    // Numbers are rejected, like JS_ToBigInt64()
+    val = JS_NewFloat64(ctx, 1.5);
+    assert(!JS_ToBigIntBytes(ctx, &big_len, val));
+    assert(big_len == 0);
+    assert(JS_HasException(ctx));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+
+    // too large
+    big_len = 1024 * 1024 / 8 + 1;
+    big = calloc(big_len, 1);
+    big[big_len - 1] = 0x01;
+    val = JS_NewBigIntFromBytes(ctx, big, big_len);
+    assert(JS_IsException(val));
+    val = JS_GetException(ctx);
+    assert(JS_IsError(val));
+    JS_FreeValue(ctx, val);
+    // redundant sign bytes do not count towards the limit
+    big[big_len - 1] = 0x00;
+    big[0] = 0x2a;
+    val = JS_NewBigIntFromBytes(ctx, big, big_len);
+    {
+        JSValue expected = eval(ctx, "42n");
+        assert(JS_IsStrictEqual(ctx, val, expected));
+        JS_FreeValue(ctx, expected);
+    }
+    JS_FreeValue(ctx, val);
+    free(big);
+
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 void new_typed_array(void)
 {
     JSValueConst argv[4];
@@ -2881,6 +3004,7 @@ int main(void)
     get_class_name();
     object_from();
     add_intrinsic_bigint();
+    bigint_bytes();
     new_typed_array();
     std_eval_interrupt_handler();
     private_symbols();
