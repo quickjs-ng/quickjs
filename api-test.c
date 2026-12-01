@@ -1670,8 +1670,7 @@ static void typed_array_sort_index_overflow(void)
     JSContext *ctx;
     uint8_t *buf;
 
-    /* the data is never read, but keep it real memory so a regression
-       corrupts the heap in a way ASan can see rather than segfaulting */
+    // the data is never read; real memory lets ASan catch heap corruption
     buf = calloc(1, len);
     rt = new_runtime();
     ctx = JS_NewContext(rt);
@@ -1683,9 +1682,7 @@ static void typed_array_sort_index_overflow(void)
     JS_SetPropertyStr(ctx, global, "buf", buffer);
     JS_FreeValue(ctx, global);
 
-    /* Cap memory so that the correctly computed 4 GB index array also
-       fails to allocate on 64 bit platforms; the undersized allocation a
-       32 bit platform computes fits well within the cap. */
+    // make the 4 GB index array fail to allocate on 64 bit platforms too
     JS_ComputeMemoryUsage(rt, &stats);
     JS_SetMemoryLimit(rt, (size_t)stats.malloc_size + 1024 * 1024);
 
@@ -1975,8 +1972,8 @@ static void resize_external_array_buffer(void)
     JS_FreeRuntime(rt);
 }
 
-/* hands the buffer over to the runtime allocator, the way quickjs manages the
-   memory of ArrayBuffers it allocates itself */
+// hand the buffer over to the runtime allocator, like quickjs does with
+// its own ArrayBuffers
 static void *runtime_realloc_func(JSRuntime *rt, void *opaque, void *ptr,
                                   size_t size)
 {
@@ -2105,8 +2102,7 @@ static void get_class_name(void)
     assert(JS_ATOM_NULL == JS_GetClassName(rt, unregistered_class_id));
     assert(JS_ATOM_NULL == JS_GetClassName(rt, class_id + 4096));
 
-    /* the caller owns the returned atom; the class keeps its own reference,
-       so releasing it repeatedly doesn't free the name out from under it */
+    // JS_GetClassName() returns a new reference
     for (i = 0; i < 64; i++)
         JS_FreeAtom(ctx, JS_GetClassName(rt, class_id));
     atom = JS_GetClassName(rt, class_id);
@@ -2116,11 +2112,7 @@ static void get_class_name(void)
     JS_FreeCString(ctx, s);
     JS_FreeAtom(ctx, atom);
 
-    /* every registered class has a name, and it is a name rather than a
-       number: returning the class id instead produced a valid-looking atom,
-       either an unrelated predefined one for a small id or the id spelled out
-       in decimal for a large one, so check the whole table rather than the
-       handful of classes spelled out above */
+    // every class has a name, not its class id spelled out as an atom
     {
         JSClassID id;
         int registered = 0;
@@ -2146,8 +2138,7 @@ static void get_class_name(void)
         assert(registered > 20);
     }
 
-    /* two classes sharing a name share the interned atom, and the name does
-       not depend on which context asks */
+    // classes with the same name share the atom, in any context
     {
         JSClassDef def2 = (JSClassDef){ .class_name = "MyClass" };
         JSClassID class_id2 = 0;
