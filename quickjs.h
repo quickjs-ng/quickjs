@@ -315,9 +315,8 @@ static inline bool JS_VALUE_IS_NAN(JSValue v)
 #else /* !JS_NAN_BOXING */
 
 typedef union JSValueUnion {
-    /* JS_MKVAL() writes all 64 bits even though only 32 are needed:
-       leaving the upper half uninitialized makes GCC 14+ generate much
-       slower code on x86-64 */
+    // leaving the upper 32 bits uninitialized makes GCC 14+ generate much
+    // slower code on x86-64
     uint64_t uint64;
     double float64;
     void *ptr;
@@ -1098,20 +1097,14 @@ JS_EXTERN JSValue JS_ParseJSON(JSContext *ctx, const char *buf, size_t buf_len,
 JS_EXTERN JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
                                    JSValueConst replacer, JSValueConst space0);
 
-/* Manages the backing memory of an externally created ArrayBuffer.
-   When 'size' is zero, 'ptr' must be freed and NULL returned. Otherwise the
-   block must be resized to 'size' bytes and the new pointer returned, or NULL
-   if that is not possible, indicating a memory error, in which case 'ptr' must
-   stay valid and the ArrayBuffer keeps its current size. */
+// frees 'ptr' and returns NULL if 'size' is zero, else resizes the block;
+// on failure, returns NULL and 'ptr' stays valid
 typedef void *JSReallocArrayBufferDataFunc(JSRuntime *rt, void *opaque,
                                            void *ptr, size_t size);
-/* Creates an ArrayBuffer backed by 'buf'. Pass a zero 'max_len' for a regular,
-   fixed length ArrayBuffer; a non-zero 'max_len' makes it resizable and is its
-   maxByteLength. 'realloc_func' may be NULL if the memory must not be managed
-   by quickjs at all; such an ArrayBuffer can neither be resized nor
-   transferred to a different length. It is required for resizable
-   ArrayBuffers, except for SharedArrayBuffers: those commit their maximum size
-   upfront and therefore need 'buf' to be at least 'max_len' bytes big. */
+// resizable if 'max_len' > 0. Without 'realloc_func', quickjs doesn't
+// manage 'buf' and the ArrayBuffer can't be resized or transferred to a
+// different length. Resizable ArrayBuffers need 'realloc_func', resizable
+// SharedArrayBuffers don't but their 'buf' must be 'max_len' bytes big.
 JS_EXTERN JSValue JS_NewArrayBuffer(JSContext *ctx, uint8_t *buf, size_t len,
                                     size_t max_len,
                                     JSReallocArrayBufferDataFunc *realloc_func,

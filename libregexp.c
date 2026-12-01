@@ -32,8 +32,7 @@
 #include "libregexp.h"
 #include "libunicode.h"
 
-/* ASCII identifier tables, used by lre_js_is_ident_first/next in libregexp.h
-   and by quickjs.c. */
+// used by lre_js_is_ident_first() and lre_js_is_ident_next()
 uint32_t const lre_id_start_table_ascii[4] = {
     /* $ A-Z _ a-z */
     0x00000000, 0x00000010, 0x87FFFFFE, 0x07FFFFFE
@@ -237,8 +236,7 @@ static __maybe_unused void re_string_list_dump(const char *str, const REStringLi
 }
 #endif /* DUMP_REOP */
 
-/* 'buf' is NULL if 'len' is zero: the empty string is a valid member of a
-   string set, e.g. /[\q{}]/v */
+// 'buf' is NULL if 'len' is zero, e.g. /[\q{}]/v
 static int re_string_find2(REStringList *s, int len, const uint32_t *buf,
                            uint32_t h0, bool add_flag)
 {
@@ -1354,8 +1352,7 @@ static int re_emit_string_list(REParseState *s, const REStringList *sl)
             }
             if (!is_last) {
                 last_match_pos = re_emit_op_u32(s, REOP_goto, last_match_pos);
-                /* the positions to patch are only valid if all the byte code
-                   could be emitted */
+                // split_pos is only valid if all byte code was emitted
                 if (dbuf_error(&s->byte_code))
                     goto out_of_memory;
                 put_u32(s->byte_code.buf + split_pos, s->byte_code.size - (split_pos + 4));
@@ -1895,8 +1892,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
     bool greedy, is_neg, is_backward_lookahead;
     REStringList cr_s, *cr = &cr_s;
 
-    /* after a failed allocation the byte code is incomplete and 'buf' may
-       still be NULL: stop before computing positions inside it */
+    // 'buf' can be NULL after an allocation failure
     if (dbuf_error(&s->byte_code))
         return re_parse_out_of_memory(s);
 
@@ -2486,8 +2482,7 @@ static int re_parse_disjunction(REParseState *s, bool is_backward_dir)
         if (re_parse_alternative(s, is_backward_dir))
             return -1;
 
-        /* patch the goto ('pos' is only valid if the placeholder for the
-           offset could be emitted) */
+        // 'pos' is only valid if the placeholder was emitted
         if (dbuf_error(&s->byte_code))
             return re_parse_out_of_memory(s);
         len = s->byte_code.size - (pos + 4);
@@ -3431,9 +3426,7 @@ int lre_get_alloc_count(const uint8_t *bc_buf)
         bc_buf[RE_HEADER_REGISTER_COUNT];
 }
 
-/* Structurally validate serialized regexp bytecode (e.g. from JS_ReadObject)
-   before it is executed: a present header and a body length that fits within
-   the buffer. Returns 0 on success, -1 if the bytecode is malformed. */
+// returns -1 if the header or the body length of the byte code is invalid
 int lre_check_bytecode(const uint8_t *bc_buf, int bc_buf_len)
 {
     uint32_t re_bytecode_len;

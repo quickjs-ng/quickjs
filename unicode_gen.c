@@ -151,8 +151,7 @@ char *get_line(char *buf, int buf_size, FILE *f)
     return buf;
 }
 
-/* hashed set of code point sequences, used to collect the RGI emoji ZWJ
-   sequences */
+// set of code point sequences, for the RGI emoji ZWJ sequences
 typedef struct REString {
     struct REString *next;
     uint32_t hash;
@@ -873,9 +872,8 @@ static bool is_emoji_modifier(uint32_t c)
     return (c >= 0x1f3fb && c <= 0x1f3ff);
 }
 
-/* the sequence properties are stored either as a code point property
-   (when the sequence can be derived from its first code point) or in a
-   dedicated table */
+// a code point property if the sequence follows from its first code point,
+// else a table of its own
 static void add_sequence_prop(int idx, int seq_len, int *seq)
 {
     int i;
@@ -893,8 +891,7 @@ static void add_sequence_prop(int idx, int seq_len, int *seq)
         }
         break;
     case SEQUENCE_PROP_RGI_Emoji_Modifier_Sequence:
-        /* no table needed: the sequences are Emoji_Modifier_Base followed
-           by one of the 5 emoji modifiers */
+        // Emoji_Modifier_Base followed by one of the 5 emoji modifiers
         assert(seq_len == 2);
         assert(is_emoji_modifier(seq[1]));
         assert(get_prop(seq[0], PROP_Emoji_Modifier_Base));
@@ -2135,10 +2132,9 @@ static bool is_emoji_hair_color(uint32_t c)
 #define EMOJI_MOD_TYPE2  2
 #define EMOJI_MOD_TYPE2D 3
 
-/* Test whether all the variants of 'buf' obtained by substituting the emoji
-   modifiers at 'mod_pos' and the hair color at 'hc_pos' are present in 'sl'.
-   If 'mark_flag' is true, they are marked as already handled. 'buf' is
-   modified. */
+// true if all variants of 'buf' with the emoji modifiers at 'mod_pos' and
+// the hair color at 'hc_pos' are in 'sl'; 'mark_flag' marks them as handled.
+// 'buf' is modified.
 static bool mark_zwj_string(REStringList *sl, uint32_t *buf, int len,
                            int mod_type, int *mod_pos, int hc_pos,
                            bool mark_flag)
@@ -2202,10 +2198,9 @@ static bool mark_zwj_string(REStringList *sl, uint32_t *buf, int len,
     return true;
 }
 
-/* encode a ZWJ sequence as a length followed by 16 bit code points. The
-   ZWJ separators, the presentation selectors and the emoji modifiers are
-   encoded in the code points, see unicode_sequence_prop1() in
-   libunicode.c */
+// length followed by 16 bit code points; the ZWJ separators, presentation
+// selectors and emoji modifiers are encoded in the code points, see
+// unicode_sequence_prop1() in libunicode.c
 static void zwj_encode_string(DynBuf *dbuf, const uint32_t *buf, int len,
                               int mod_type)
 {

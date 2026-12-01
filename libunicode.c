@@ -1166,8 +1166,7 @@ int unicode_script(CharRange *cr,
     bool is_common;
 
     if (!strcmp(script_name, "Unknown") || !strcmp(script_name, "Zzzz")) {
-        /* "Unknown" (ISO 15924 code "Zzzz") is excluded from the name table;
-           it matches every character outside any script. */
+        // not in the name table; matches everything outside any script
         script_idx = UNICODE_SCRIPT_Unknown;
     } else {
         script_idx = unicode_find_name(unicode_script_name_table, script_name);
@@ -1210,8 +1209,7 @@ int unicode_script(CharRange *cr,
         else
             v = *p++;
         c1 = c + n + 1;
-        /* only script-bearing ranges (type != 0); for Unknown, match every
-           such range and invert afterwards */
+        // for Unknown, collect all scripts and invert afterwards
         if (type != 0 &&
             (v == script_idx || script_idx == UNICODE_SCRIPT_Unknown)) {
             if (cr_add_interval(cr1, c, c1))
@@ -1704,9 +1702,7 @@ int unicode_general_category(CharRange *cr, const char *gc_name)
 
 /* 'cr' must be initialized and empty. Return 0 if OK, -1 if error, -2
    if not found */
-/* Unicode "properties of strings" (e.g. \p{RGI_Emoji}) used by the v flag;
-   expands a string property into a list of code-point sequences via the
-   callback. Returns -2 if the property name is unknown. */
+// properties of strings, e.g. \p{RGI_Emoji}
 #define SEQ_MAX_LEN 16
 
 static int unicode_sequence_prop1(int seq_prop_idx, UnicodeSequencePropCB *cb, void *opaque,

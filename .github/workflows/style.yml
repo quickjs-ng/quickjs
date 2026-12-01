@@ -1,0 +1,53 @@
+name: style
+
+on:
+  pull_request:
+    paths:
+      - '**.c'
+      - '**.h'
+      - '.github/workflows/style.yml'
+
+jobs:
+  comments:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # Rejects new multi-line /* */ comments whose continuation lines lack
+      # a leading '*'. Use // comments instead.
+      - name: Check comment style
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git diff -U0 --no-renames --diff-filter=AM "$BASE"...HEAD -- '*.c' '*.h' |
+          python3 -I -c '
+          import re, sys
+          added = {}
+          name = None
+          for line in sys.stdin:
+              if line.startswith("+++ "):
+                  name = line[6:].rstrip("\n")
+              elif line.startswith("@@ "):
+                  m = re.match(r"@@ -\S+ \+(\d+)(?:,(\d+))? @@", line)
+                  start, count = int(m[1]), int(m[2] or 1)
+                  added.setdefault(name, set()).update(range(start, start + count))
+          bad = 0
+          for name, lines in added.items():
+              text = open(name, errors="replace").read().split("\n")
+              i = 0
+              while i < len(text):
+                  k = text[i].find("/*")
+                  if k < 0 or "*/" in text[i][k:] or "\"" in text[i][:k]:
+                      i += 1
+                      continue
+                  j = i + 1
+                  while j < len(text) and "*/" not in text[j]:
+                      j += 1
+                  if j < len(text) and not text[i+1].lstrip().startswith("*"):
+                      if lines & set(range(i + 1, j + 2)):
+                          print(f"::error file={name},line={i+1}::use // for multi-line comments")
+                          bad += 1
+                  i = j + 1
+          sys.exit(bad > 0)
+          '
