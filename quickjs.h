@@ -908,15 +908,9 @@ JS_EXTERN int JS_ToFloat64(JSContext *ctx, double *pres, JSValueConst val);
 /* return an exception if 'val' is a Number */
 JS_EXTERN int JS_ToBigInt64(JSContext *ctx, int64_t *pres, JSValueConst val);
 JS_EXTERN int JS_ToBigUint64(JSContext *ctx, uint64_t *pres, JSValueConst val);
-/* Arbitrary-precision BigInt conversion, as little-endian two's complement
-   bytes (the most significant bit of the last byte is the sign).
-   JS_NewBigIntFromBytes() accepts any length (len == 0 is 0n) and throws a
-   RangeError if the value exceeds the maximum BigInt size.
-   JS_ToBigIntBytes() converts 'val' like JS_ToBigInt64() (an exception is
-   raised if 'val' is a Number) and returns the minimal encoding, of length
-   *plen (0 for 0n), allocated with js_malloc() and to be freed with
-   js_free(). It returns NULL on exception. */
+// |buf| is little-endian two's complement; |len| == 0 is 0n
 JS_EXTERN JSValue JS_NewBigIntFromBytes(JSContext *ctx, const uint8_t *buf, size_t len);
+// returns little-endian two's complement bytes, free with js_free()
 JS_EXTERN uint8_t *JS_ToBigIntBytes(JSContext *ctx, size_t *plen, JSValueConst val);
 /* same as JS_ToInt64() but allow BigInt */
 JS_EXTERN int JS_ToInt64Ext(JSContext *ctx, int64_t *pres, JSValueConst val);

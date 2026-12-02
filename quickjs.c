@@ -15438,52 +15438,48 @@ int JS_ToBigUint64(JSContext *ctx, uint64_t *pres, JSValueConst val)
     return JS_ToBigInt64Free(ctx, (int64_t *)pres, js_dup(val));
 }
 
-/* return true if the most significant byte of the little-endian two's
-   complement number buf[0..len-1] (len >= 2) is a redundant sign extension */
-static inline bool js_bigint_byte_redundant(uint8_t hi, uint8_t next)
+// true if |hi| only sign-extends |lo|
+static bool js_bigint_redundant_byte(uint8_t hi, uint8_t lo)
 {
-    return (hi == 0x00 && !(next & 0x80)) || (hi == 0xff && (next & 0x80));
+    return hi == (lo & 0x80 ? 0xff : 0x00);
+}
+
+static uint8_t js_bigint_get_byte(const JSBigInt *p, size_t i)
+{
+    return p->tab[i / sizeof(js_limb_t)] >> (i % sizeof(js_limb_t) * 8);
 }
 
 JSValue JS_NewBigIntFromBytes(JSContext *ctx, const uint8_t *buf, size_t len)
 {
     JSBigInt *p;
-    js_limb_t v;
-    size_t i, n_limbs;
+    size_t i, n;
     int shift;
 
-    /* strip redundant sign bytes so the result is normalized */
-    while (len > 1 && js_bigint_byte_redundant(buf[len - 1], buf[len - 2]))
+    while (len > 1 && js_bigint_redundant_byte(buf[len - 1], buf[len - 2]))
         len--;
     if (len == 0 || (len == 1 && buf[0] == 0))
         return __JS_NewShortBigInt(ctx, 0);
-    if (len > (size_t)JS_BIGINT_MAX_SIZE * (JS_LIMB_BITS / 8))
+    n = (len + sizeof(js_limb_t) - 1) / sizeof(js_limb_t);
+    if (n > JS_BIGINT_MAX_SIZE)
         return JS_ThrowRangeError(ctx, "BigInt is too large to allocate");
-    n_limbs = (len - 1) / (JS_LIMB_BITS / 8) + 1;
-    p = js_bigint_new(ctx, n_limbs);
+    p = js_bigint_new(ctx, n);
     if (!p)
         return JS_EXCEPTION;
-    for(i = 0; i < n_limbs; i++)
-        p->tab[i] = 0;
-    for(i = 0; i < len; i++) {
-        v = buf[i];
-        p->tab[i / (JS_LIMB_BITS / 8)] |= v << ((i % (JS_LIMB_BITS / 8)) * 8);
-    }
-    /* extend the sign */
-    shift = JS_LIMB_BITS - (len % (JS_LIMB_BITS / 8)) * 8;
-    if (shift != JS_LIMB_BITS) {
-        v = p->tab[n_limbs - 1];
-        p->tab[n_limbs - 1] = (js_slimb_t)(v << shift) >> shift;
-    }
+    memset(p->tab, 0, n * sizeof(js_limb_t));
+    for(i = 0; i < len; i++)
+        p->tab[i / sizeof(js_limb_t)] |= (js_limb_t)buf[i] << (i % sizeof(js_limb_t) * 8);
+    shift = (n * sizeof(js_limb_t) - len) * 8;
+    if (shift)
+        p->tab[n - 1] = (js_slimb_t)(p->tab[n - 1] << shift) >> shift;
     return JS_CompactBigInt(ctx, p);
 }
 
 uint8_t *JS_ToBigIntBytes(JSContext *ctx, size_t *plen, JSValueConst val)
 {
-    JSBigIntBuf buf;
+    JSBigIntBuf b;
     JSBigInt *p;
     JSValue v;
-    uint8_t *out;
+    uint8_t *buf;
     size_t i, len;
 
     *plen = 0;
@@ -15491,26 +15487,23 @@ uint8_t *JS_ToBigIntBytes(JSContext *ctx, size_t *plen, JSValueConst val)
     if (JS_IsException(v))
         return NULL;
     if (JS_VALUE_GET_TAG(v) == JS_TAG_SHORT_BIG_INT)
-        p = js_bigint_set_short(&buf, v);
+        p = js_bigint_set_short(&b, v);
     else
         p = JS_VALUE_GET_PTR(v);
-#define BIGINT_BYTE(i) \
-    ((uint8_t)(p->tab[(i) / (JS_LIMB_BITS / 8)] >> (((i) % (JS_LIMB_BITS / 8)) * 8)))
-    len = p->len * (JS_LIMB_BITS / 8);
-    while (len > 1 && js_bigint_byte_redundant(BIGINT_BYTE(len - 1),
-                                               BIGINT_BYTE(len - 2)))
+    len = p->len * sizeof(js_limb_t);
+    while (len > 1 && js_bigint_redundant_byte(js_bigint_get_byte(p, len - 1),
+                                               js_bigint_get_byte(p, len - 2)))
         len--;
-    if (len == 1 && BIGINT_BYTE(0) == 0)
-        len = 0; /* 0n */
-    out = js_malloc(ctx, max_int(len, 1));
-    if (out) {
+    if (len == 1 && js_bigint_get_byte(p, 0) == 0)
+        len = 0;
+    buf = js_malloc(ctx, len ? len : 1);
+    if (buf) {
         for(i = 0; i < len; i++)
-            out[i] = BIGINT_BYTE(i);
+            buf[i] = js_bigint_get_byte(p, i);
         *plen = len;
     }
-#undef BIGINT_BYTE
     JS_FreeValue(ctx, v);
-    return out;
+    return buf;
 }
 
 static no_inline __exception int js_unary_arith_slow(JSContext *ctx,
