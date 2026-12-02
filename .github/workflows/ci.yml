@@ -114,7 +114,6 @@ jobs:
             echo "BUILD_TYPE=RelWithDebInfo" >> $GITHUB_ENV;
             echo "QJS_ENABLE_ASAN=ON" >> $GITHUB_ENV;
             echo "QJS_ENABLE_UBSAN=ON" >> $GITHUB_ENV;
-            if [ "$RUNNER_OS" = Linux ]; then echo "QJS_ENABLE_REF_COUNT_SATURATION=ON" >> $GITHUB_ENV; fi
           elif [ "${{ matrix.config.configType }}" = "msan" ]; then
             echo "BUILD_TYPE=RelWithDebInfo" >> $GITHUB_ENV;
             echo "QJS_ENABLE_MSAN=ON" >> $GITHUB_ENV;
