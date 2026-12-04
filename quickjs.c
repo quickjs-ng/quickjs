@@ -6098,11 +6098,12 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
     } else {
         /* only resize the properties */
         list_del(&sh->header.link);
-        sh_alloc = js_realloc(ctx, get_alloc_from_shape(sh),
-                              get_shape_size(new_hash_size, new_size));
+        sh_alloc = js_realloc_rt(ctx->rt, get_alloc_from_shape(sh),
+                                 get_shape_size(new_hash_size, new_size));
         if (unlikely(!sh_alloc)) {
-            /* insert again in the GC list */
+            // relink before throwing: creating the error can run the GC
             list_add_tail(&sh->header.link, &ctx->rt->gc_obj_list);
+            JS_ThrowOutOfMemory(ctx);
             return -1;
         }
         sh = get_shape_from_alloc(sh_alloc, new_hash_size);
@@ -9184,10 +9185,10 @@ static JSValue js_bytecode_eval(JSContext *ctx, const uint8_t *bytecode,
 
     obj = JS_ReadObject(ctx, bytecode, len, JS_READ_OBJ_BYTECODE);
     if (JS_IsException(obj))
-        return JS_EXCEPTION;
+        goto fail;
     fun = JS_EvalFunction(ctx, obj);
     if (JS_IsException(fun))
-        return JS_EXCEPTION;
+        goto fail;
     assert(JS_IsFunction(ctx, fun));
     result = JS_Call(ctx, fun, JS_UNDEFINED, argc, vc(argv));
     for (i = 0; i < argc; i++)
@@ -9199,6 +9200,10 @@ static JSValue js_bytecode_eval(JSContext *ctx, const uint8_t *bytecode,
         return JS_EXCEPTION;
     }
     return result;
+ fail:
+    for (i = 0; i < argc; i++)
+        JS_FreeValue(ctx, argv[i]);
+    return JS_EXCEPTION;
 }
 
 static JSValue js_bytecode_autoinit(JSContext *ctx, JSObject *p, JSAtom atom,
@@ -40933,6 +40938,10 @@ static int JS_ReadObjectAtoms(BCReaderState *s)
             if (!p)
                 return -1;
             atom = __JS_NewAtom(s->ctx->rt, p, type);
+            if (atom == JS_ATOM_NULL) {
+                JS_ThrowOutOfMemory(s->ctx);
+                return s->error_state = -1;
+            }
         }
         if (atom == JS_ATOM_NULL)
             return s->error_state = -1;

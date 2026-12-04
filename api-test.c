@@ -2507,6 +2507,101 @@ static void dynamic_import_deferred_reject(void)
     JS_FreeRuntime(rt);
 }
 
+// the GC must not find a shape unlinked when growing it fails
+static void shape_resize_oom(void)
+{
+    static const char setup_code[] =
+        "globalThis.f = function(o) {\n"
+        "    for (var i = 0; i < 3000; i++) o['k' + i] = i;\n"
+        "};\n";
+    JSValue global_object, func, obj, ret;
+    JSMemoryUsage stats;
+    size_t headroom;
+    JSRuntime *rt;
+    JSContext *ctx;
+
+    rt = new_runtime();
+    ctx = JS_NewContext(rt);
+    global_object = JS_GetGlobalObject(ctx);
+    ret = eval(ctx, setup_code);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    func = JS_GetPropertyStr(ctx, global_object, "f");
+    assert(JS_IsFunction(ctx, func));
+
+    for (headroom = 0; headroom < 128 * 1024; headroom += 64) {
+        obj = JS_NewObject(ctx);
+        // keep the heap over the GC threshold, so creating the error collects
+        JS_SetGCThreshold(rt, 0);
+        JS_ComputeMemoryUsage(rt, &stats);
+        JS_SetMemoryLimit(rt, (size_t)stats.malloc_size + headroom);
+        ret = JS_Call(ctx, func, JS_UNDEFINED, 1, (JSValueConst *)&obj);
+        JS_SetMemoryLimit(rt, 0);
+        JS_FreeValue(ctx, ret);
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, obj);
+    }
+
+    JS_FreeValue(ctx, func);
+    JS_FreeValue(ctx, global_object);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+// a lazily loaded builtin that fails to load must throw a real error and leak nothing
+static void lazy_builtin_oom(void)
+{
+    static const char setup_code[] =
+        "globalThis.f = function() {\n"
+        "    var o = {}, r = 'loaded';\n"
+        "    try {\n"
+        "        for (var i = 0; i < 20000; i++) o['k' + i] = i;\n"
+        "    } catch (e) {}\n"
+        "    try {\n"
+        "        Iterator.zip; Iterator.zipKeyed; Array.fromAsync;\n"
+        "    } catch (e) {\n"
+        "        r = typeof e;\n"
+        "    }\n"
+        "    return r;\n"
+        "};\n";
+    JSValue global_object, func, ret;
+    JSMemoryUsage stats;
+    const char *str;
+    size_t headroom;
+    JSRuntime *rt;
+    JSContext *ctx;
+
+    for (headroom = 0; headroom < 32 * 1024; headroom += 256) {
+        rt = new_runtime();
+        ctx = JS_NewContext(rt);
+        ret = eval(ctx, setup_code);
+        assert(!JS_IsException(ret));
+        JS_FreeValue(ctx, ret);
+        global_object = JS_GetGlobalObject(ctx);
+        func = JS_GetPropertyStr(ctx, global_object, "f");
+        assert(JS_IsFunction(ctx, func));
+        JS_RunGC(rt);
+        JS_ComputeMemoryUsage(rt, &stats);
+        JS_SetMemoryLimit(rt, (size_t)stats.malloc_size + headroom);
+        ret = JS_Call(ctx, func, JS_UNDEFINED, 0, NULL);
+        JS_SetMemoryLimit(rt, 0);
+        if (JS_IsException(ret)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        } else {
+            str = JS_ToCString(ctx, ret);
+            assert(str);
+            // "unknown" is the type of the internal "no exception" marker
+            assert(strcmp(str, "unknown"));
+            JS_FreeCString(ctx, str);
+        }
+        JS_FreeValue(ctx, ret);
+        JS_FreeValue(ctx, func);
+        JS_FreeValue(ctx, global_object);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
 // a Map or Set must find its keys no matter what context it is used from
 static void map_across_contexts(void)
 {
@@ -2877,6 +2972,8 @@ int main(void)
     private_symbols();
     new_context_low_memory();
     json_stringify_oom();
+    shape_resize_oom();
+    lazy_builtin_oom();
     map_across_contexts();
     wyhash_vectors();
     string_hash_8_and_16_bits();
