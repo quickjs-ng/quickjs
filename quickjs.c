@@ -15381,6 +15381,74 @@ int JS_ToBigUint64(JSContext *ctx, uint64_t *pres, JSValueConst val)
     return JS_ToBigInt64Free(ctx, (int64_t *)pres, js_dup(val));
 }
 
+// true if |hi| only sign-extends |lo|
+static bool js_bigint_redundant_byte(uint8_t hi, uint8_t lo)
+{
+    return hi == (lo & 0x80 ? 0xff : 0x00);
+}
+
+static uint8_t js_bigint_get_byte(const JSBigInt *p, size_t i)
+{
+    return p->tab[i / sizeof(js_limb_t)] >> (i % sizeof(js_limb_t) * 8);
+}
+
+JSValue JS_NewBigIntFromBytes(JSContext *ctx, const uint8_t *buf, size_t len)
+{
+    JSBigInt *p;
+    size_t i, n;
+    int shift;
+
+    while (len > 1 && js_bigint_redundant_byte(buf[len - 1], buf[len - 2]))
+        len--;
+    if (len == 0 || (len == 1 && buf[0] == 0))
+        return __JS_NewShortBigInt(ctx, 0);
+    n = (len + sizeof(js_limb_t) - 1) / sizeof(js_limb_t);
+    if (n > JS_BIGINT_MAX_SIZE)
+        return JS_ThrowRangeError(ctx, "BigInt is too large to allocate");
+    p = js_bigint_new(ctx, n);
+    if (!p)
+        return JS_EXCEPTION;
+    memset(p->tab, 0, n * sizeof(js_limb_t));
+    for(i = 0; i < len; i++)
+        p->tab[i / sizeof(js_limb_t)] |= (js_limb_t)buf[i] << (i % sizeof(js_limb_t) * 8);
+    shift = (n * sizeof(js_limb_t) - len) * 8;
+    if (shift)
+        p->tab[n - 1] = (js_slimb_t)(p->tab[n - 1] << shift) >> shift;
+    return JS_CompactBigInt(ctx, p);
+}
+
+uint8_t *JS_ToBigIntBytes(JSContext *ctx, size_t *plen, JSValueConst val)
+{
+    JSBigIntBuf b;
+    JSBigInt *p;
+    JSValue v;
+    uint8_t *buf;
+    size_t i, len;
+
+    *plen = 0;
+    v = JS_ToBigInt(ctx, val);
+    if (JS_IsException(v))
+        return NULL;
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_SHORT_BIG_INT)
+        p = js_bigint_set_short(&b, v);
+    else
+        p = JS_VALUE_GET_PTR(v);
+    len = p->len * sizeof(js_limb_t);
+    while (len > 1 && js_bigint_redundant_byte(js_bigint_get_byte(p, len - 1),
+                                               js_bigint_get_byte(p, len - 2)))
+        len--;
+    if (len == 1 && js_bigint_get_byte(p, 0) == 0)
+        len = 0;
+    buf = js_malloc(ctx, len ? len : 1);
+    if (buf) {
+        for(i = 0; i < len; i++)
+            buf[i] = js_bigint_get_byte(p, i);
+        *plen = len;
+    }
+    JS_FreeValue(ctx, v);
+    return buf;
+}
+
 static no_inline __exception int js_unary_arith_slow(JSContext *ctx,
                                                      JSValue *sp,
                                                      OPCodeEnum op)

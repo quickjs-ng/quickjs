@@ -2206,6 +2206,73 @@ void add_intrinsic_bigint(void)
     JS_FreeRuntime(rt);
 }
 
+void bigint_bytes(void)
+{
+    static const struct {
+        const char *expr;
+        uint8_t buf[16];
+        size_t len;
+        bool minimal;
+    } tests[] = {
+        {"0n", {0}, 0, true},
+        {"1n", {1}, 1, true},
+        {"-1n", {0xff}, 1, true},
+        {"128n", {0x80, 0}, 2, true},
+        {"-128n", {0x80}, 1, true},
+        {"-129n", {0x7f, 0xff}, 2, true},
+        {"2n**31n", {0, 0, 0, 0x80, 0}, 5, true},
+        {"-(2n**63n)", {0, 0, 0, 0, 0, 0, 0, 0x80}, 8, true},
+        {"2n**70n", {0, 0, 0, 0, 0, 0, 0, 0, 0x40}, 9, true},
+        {"-(2n**70n)", {0, 0, 0, 0, 0, 0, 0, 0, 0xc0}, 9, true},
+        {"0n", {0, 0, 0}, 3, false},
+        {"1n", {1, 0, 0, 0, 0, 0, 0, 0, 0}, 9, false},
+        {"-1n", {0xff, 0xff, 0xff, 0xff, 0xff}, 5, false},
+    };
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue expected, val;
+    uint8_t *buf;
+    size_t i, len;
+
+    for (i = 0; i < countof(tests); i++) {
+        expected = eval(ctx, tests[i].expr);
+        val = JS_NewBigIntFromBytes(ctx, tests[i].buf, tests[i].len);
+        assert(JS_IsStrictEqual(ctx, val, expected));
+        buf = JS_ToBigIntBytes(ctx, &len, expected);
+        assert(buf);
+        if (tests[i].minimal) {
+            assert(len == tests[i].len);
+            assert(!memcmp(buf, tests[i].buf, len));
+        }
+        js_free(ctx, buf);
+        JS_FreeValue(ctx, val);
+        JS_FreeValue(ctx, expected);
+    }
+
+    expected = eval(ctx, "-(3n**5000n)");
+    buf = JS_ToBigIntBytes(ctx, &len, expected);
+    assert(buf);
+    val = JS_NewBigIntFromBytes(ctx, buf, len);
+    assert(JS_IsStrictEqual(ctx, val, expected));
+    js_free(ctx, buf);
+    JS_FreeValue(ctx, val);
+    JS_FreeValue(ctx, expected);
+
+    val = JS_NewFloat64(ctx, 1.5);
+    assert(!JS_ToBigIntBytes(ctx, &len, val));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+
+    len = 1024 * 1024 / 8 + 1;
+    buf = calloc(len, 1);
+    buf[len - 1] = 1;
+    assert(JS_IsException(JS_NewBigIntFromBytes(ctx, buf, len)));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    free(buf);
+
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 void new_typed_array(void)
 {
     JSValueConst argv[4];
@@ -2872,6 +2939,7 @@ int main(void)
     get_class_name();
     object_from();
     add_intrinsic_bigint();
+    bigint_bytes();
     new_typed_array();
     std_eval_interrupt_handler();
     private_symbols();

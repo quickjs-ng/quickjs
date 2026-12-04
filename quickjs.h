@@ -907,6 +907,10 @@ JS_EXTERN int JS_ToFloat64(JSContext *ctx, double *pres, JSValueConst val);
 /* return an exception if 'val' is a Number */
 JS_EXTERN int JS_ToBigInt64(JSContext *ctx, int64_t *pres, JSValueConst val);
 JS_EXTERN int JS_ToBigUint64(JSContext *ctx, uint64_t *pres, JSValueConst val);
+// |buf| is little-endian two's complement; |len| == 0 is 0n
+JS_EXTERN JSValue JS_NewBigIntFromBytes(JSContext *ctx, const uint8_t *buf, size_t len);
+// returns little-endian two's complement bytes, free with js_free()
+JS_EXTERN uint8_t *JS_ToBigIntBytes(JSContext *ctx, size_t *plen, JSValueConst val);
 /* same as JS_ToInt64() but allow BigInt */
 JS_EXTERN int JS_ToInt64Ext(JSContext *ctx, int64_t *pres, JSValueConst val);
 
