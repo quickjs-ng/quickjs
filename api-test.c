@@ -2336,6 +2336,68 @@ static void json_stringify_oom(void)
     JS_FreeRuntime(rt);
 }
 
+static void bigint_pow_oom(void)
+{
+    static const char setup_code[] =
+        "globalThis.f = () => 3n ** 5000n;\n"
+        "f();\n";
+    JSValue global_object, func, ret;
+    JSMemoryUsage stats;
+    uint32_t headroom;
+    JSRuntime *rt;
+    JSContext *ctx;
+
+    rt = new_runtime();
+    ctx = JS_NewContext(rt);
+    global_object = JS_GetGlobalObject(ctx);
+
+    ret = eval(ctx, setup_code);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+
+    func = JS_GetPropertyStr(ctx, global_object, "f");
+    assert(JS_IsFunction(ctx, func));
+
+    for (headroom = 0; headroom < 4096; headroom += 16) {
+        JS_ComputeMemoryUsage(rt, &stats);
+        JS_SetMemoryLimit(rt, (size_t)stats.malloc_size + headroom);
+        ret = JS_Call(ctx, func, JS_UNDEFINED, 0, NULL);
+        JS_SetMemoryLimit(rt, 0);
+        JS_FreeValue(ctx, ret);
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+
+    JS_FreeValue(ctx, func);
+    JS_FreeValue(ctx, global_object);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+static void bigint_string_compare_exception(void)
+{
+    static const char *const codes[] = {
+        "'1'.repeat(1e6) == 1n",
+        "1n == '1'.repeat(1e6)",
+        "'1'.repeat(1e6) < 1n",
+        "1n < '1'.repeat(1e6)",
+    };
+    JSRuntime *rt;
+    JSContext *ctx;
+    JSValue ret;
+    size_t i;
+
+    rt = new_runtime();
+    ctx = JS_NewContext(rt);
+    for (i = 0; i < countof(codes); i++) {
+        ret = eval(ctx, codes[i]);
+        assert(JS_IsException(ret));
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        assert(!JS_HasException(ctx));
+    }
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 struct dynamic_import_state {
     int import_calls;
     int attribute_calls;
@@ -2877,6 +2939,8 @@ int main(void)
     private_symbols();
     new_context_low_memory();
     json_stringify_oom();
+    bigint_pow_oom();
+    bigint_string_compare_exception();
     map_across_contexts();
     wyhash_vectors();
     string_hash_8_and_16_bits();
