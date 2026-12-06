@@ -20167,6 +20167,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                    idx == (uint32_t)p->u.array.count &&
                                    p->fast_array &&
                                    p->extensible &&
+                                   (get_shape_prop(p->shape)->flags & JS_PROP_WRITABLE) &&
                                    p->shape->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) &&
                                    ctx->std_array_prototype)) {
                             /* fast path to add an element */
