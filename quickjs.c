@@ -63152,6 +63152,7 @@ static JSValue js_atomics_wait(JSContext *ctx,
     uint64_t idx;
     JSObject *p;
     JSAtomicsWaiter waiter_s, *waiter;
+    uint64_t timeout_ns, deadline, now;
     int ret, size_log2, res;
     double d;
 
@@ -63204,16 +63205,28 @@ static JSValue js_atomics_wait(JSContext *ctx,
     list_add_tail(&waiter->link, &js_atomics_waiter_list);
 
     if (timeout == INT64_MAX) {
-        js_cond_wait(&waiter->cond, &js_atomics_mutex);
-        ret = 0;
+        while (waiter->linked)
+            js_cond_wait(&waiter->cond, &js_atomics_mutex);
     } else {
-        ret = js_cond_timedwait(&waiter->cond, &js_atomics_mutex, timeout * 1e6 /* to ns */);
+        timeout_ns = timeout * 1e6;
+        deadline = js__hrtime_ns() + timeout_ns;
+        if (deadline < timeout_ns)
+            deadline = UINT64_MAX;
+        while (waiter->linked) {
+            if (js_cond_timedwait(&waiter->cond, &js_atomics_mutex, timeout_ns))
+                break;
+            now = js__hrtime_ns();
+            if (now >= deadline)
+                break;
+            timeout_ns = deadline - now;
+        }
     }
-    if (waiter->linked)
+    ret = waiter->linked;
+    if (ret)
         list_del(&waiter->link);
     js_mutex_unlock(&js_atomics_mutex);
     js_cond_destroy(&waiter->cond);
-    if (ret == -1) {
+    if (ret) {
         return JS_AtomToString(ctx, JS_ATOM_timed_out);
     } else {
         return JS_AtomToString(ctx, JS_ATOM_ok);
