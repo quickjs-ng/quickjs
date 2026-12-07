@@ -882,6 +882,9 @@ typedef struct JSFunctionBytecode {
     JSContext *realm; /* function realm */
     JSValue *cpool; /* constant pool (self pointer) */
     JSAtom filename;
+    // name of the script or module that created this eval or Function
+    // code, JS_ATOM_NULL for other code (the name is then 'filename')
+    JSAtom script_or_module;
     int line_num;
     int col_num;
     int source_len;
@@ -22585,6 +22588,7 @@ typedef struct JSFunctionDef {
 
     /* pc2line table */
     JSAtom filename;
+    JSAtom script_or_module; /* see JSFunctionBytecode.script_or_module */
     int line_num;
     int col_num;
     DynBuf pc2line;
@@ -31968,6 +31972,14 @@ static int js_link_module(JSContext *ctx, JSModuleDef *m)
     return 0;
 }
 
+/* name of the script or module that a bytecode function belongs to */
+static JSAtom js_bytecode_script_or_module(JSFunctionBytecode *b)
+{
+    if (b->script_or_module != JS_ATOM_NULL)
+        return b->script_or_module;
+    return b->filename;
+}
+
 /* return JS_ATOM_NULL if the name cannot be found. Only works with
    not striped bytecode functions. */
 JSAtom JS_GetScriptOrModuleName(JSContext *ctx, int n_stack_levels)
@@ -31975,9 +31987,6 @@ JSAtom JS_GetScriptOrModuleName(JSContext *ctx, int n_stack_levels)
     JSStackFrame *sf;
     JSFunctionBytecode *b;
     JSObject *p;
-    /* XXX: currently we just use the filename of the englobing
-       function. It does not work for eval(). Need to add a
-       ScriptOrModule info in JSFunctionBytecode */
     sf = ctx->rt->current_stack_frame;
     if (!sf)
         return JS_ATOM_NULL;
@@ -31992,7 +32001,7 @@ JSAtom JS_GetScriptOrModuleName(JSContext *ctx, int n_stack_levels)
     if (!js_class_has_bytecode(p->class_id))
         return JS_ATOM_NULL;
     b = p->u.func.function_bytecode;
-    return JS_DupAtom(ctx, b->filename);
+    return JS_DupAtom(ctx, js_bytecode_script_or_module(b));
 }
 
 JSAtom JS_GetModuleName(JSContext *ctx, JSModuleDef *m)
@@ -33277,6 +33286,7 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
         list_add_tail(&fd->link, &parent->child_list);
         fd->is_strict_mode = parent->is_strict_mode;
         fd->parent_scope_level = parent->scope_level;
+        fd->script_or_module = JS_DupAtom(ctx, parent->script_or_module);
     }
 
     fd->is_eval = is_eval;
@@ -33410,6 +33420,7 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
         js_free(ctx, fd->scopes);
 
     JS_FreeAtom(ctx, fd->filename);
+    JS_FreeAtom(ctx, fd->script_or_module);
     dbuf_free(&fd->pc2line);
 
     js_free(ctx, fd->source);
@@ -37463,6 +37474,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
        JSFunctionBytecode structure, avoiding allocation overhead
      */
     b->filename = fd->filename;
+    b->script_or_module = fd->script_or_module;
     b->line_num = fd->line_num;
     b->col_num = fd->col_num;
 
@@ -37543,6 +37555,7 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
 
     JS_FreeAtomRT(rt, b->func_name);
     JS_FreeAtomRT(rt, b->filename);
+    JS_FreeAtomRT(rt, b->script_or_module);
     js_free_rt(rt, b->pc2line_buf);
     js_free_rt(rt, b->source);
 
@@ -38510,6 +38523,28 @@ JSValue JS_EvalFunction(JSContext *ctx, JSValue fun_obj)
 
 #ifndef QJS_DISABLE_PARSER
 
+// ECMA-262 GetActiveScriptOrModule: the name of the script or module of
+// the nearest bytecode function on the stack. Frames of C functions are
+// skipped, as built-in function contexts have no ScriptOrModule. Returns
+// JS_ATOM_NULL if there is none.
+static JSAtom js_get_active_script_or_module(JSContext *ctx)
+{
+    JSStackFrame *sf;
+    JSFunctionBytecode *b;
+    JSObject *p;
+
+    for (sf = ctx->rt->current_stack_frame; sf; sf = sf->prev_frame) {
+        if (JS_VALUE_GET_TAG(sf->cur_func) != JS_TAG_OBJECT)
+            continue;
+        p = JS_VALUE_GET_OBJ(sf->cur_func);
+        if (!js_class_has_bytecode(p->class_id))
+            continue;
+        b = p->u.func.function_bytecode;
+        return JS_DupAtom(ctx, js_bytecode_script_or_module(b));
+    }
+    return JS_ATOM_NULL;
+}
+
 /* 'input' must be zero terminated i.e. input[input_len] = '\0'. */
 /* `export_name` and `input` may be pure ASCII or UTF-8 encoded */
 static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
@@ -38559,6 +38594,10 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     fd = js_new_function_def(ctx, NULL, true, false, filename, line, 1);
     if (!fd)
         goto fail1;
+    // eval and Function code belong to the script or module that
+    // creates them (ECMA-262 PerformEval, CreateDynamicFunction)
+    if (eval_type == JS_EVAL_TYPE_DIRECT || eval_type == JS_EVAL_TYPE_INDIRECT)
+        fd->script_or_module = js_get_active_script_or_module(ctx);
     s->cur_func = fd;
     fd->eval_type = eval_type;
     fd->has_this_binding = (eval_type != JS_EVAL_TYPE_DIRECT);
