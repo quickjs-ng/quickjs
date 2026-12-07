@@ -40047,6 +40047,8 @@ static JSValue JS_ReadBigInt(BCReaderState *s)
         p->tab[p->len - 1] = v;
     }
     bc_read_trace(s, "}\n");
+    /* the input may contain redundant sign bytes */
+    p = js_bigint_normalize(s->ctx, p);
     return JS_CompactBigInt(s->ctx, p);
  fail:
     js_free(s->ctx, p);
