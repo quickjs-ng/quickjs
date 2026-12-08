@@ -467,6 +467,94 @@ static void module_serde(void)
     JS_FreeRuntime(rt);
 }
 
+static const char *const retired_sources[][2] = {
+    {"retired:leaf", "export const x = 1;"},
+    {"retired:chain", "export * as leaf from \"retired:leaf\";"},
+    {"retired:main",
+     "import * as chain from \"retired:chain\";\n"
+     "globalThis.chain = chain;\n"
+     "globalThis.answer = () => 42;\n"},
+    {"retired:shared", "export const y = 2;"},
+    {"live", "import {y} from \"retired:shared\"; globalThis.y = y;"},
+};
+
+static JSModuleDef *retired_loader(JSContext *ctx, const char *name,
+                                   void *opaque)
+{
+    for (size_t i = 0; i < countof(retired_sources); i++) {
+        if (strcmp(name, retired_sources[i][0]))
+            continue;
+        const char *code = retired_sources[i][1];
+        JSValue mod = JS_Eval(ctx, code, strlen(code), name,
+                              JS_EVAL_TYPE_MODULE|JS_EVAL_FLAG_COMPILE_ONLY);
+        if (JS_IsException(mod))
+            return NULL;
+        JSModuleDef *m = JS_VALUE_GET_PTR(mod);
+        JS_FreeValue(ctx, mod);
+        return m;
+    }
+    JS_ThrowReferenceError(ctx, "could not load module %s", name);
+    return NULL;
+}
+
+static bool is_retired(const char *module_name, void *opaque)
+{
+    return !strncmp(module_name, "retired:", strlen("retired:"));
+}
+
+static void eval_module(JSContext *ctx, const char *code, const char *name)
+{
+    JSValue ret = JS_Eval(ctx, code, strlen(code), name, JS_EVAL_TYPE_MODULE);
+    assert(JS_IsPromise(ret));
+    assert(JS_PROMISE_FULFILLED == JS_PromiseState(ctx, ret));
+    JS_FreeValue(ctx, ret);
+}
+
+static int32_t eval_int(JSContext *ctx, const char *code)
+{
+    int32_t n;
+    JSValue ret = eval(ctx, code);
+    assert(!JS_ToInt32(ctx, &n, ret));
+    JS_FreeValue(ctx, ret);
+    return n;
+}
+
+// A host that reloads code under new module names frees the old modules.
+// Their functions and namespaces stay usable, a module that a remaining
+// module imports stays.
+static void free_retired_modules(void)
+{
+    JSRuntime *rt = new_runtime();
+    JS_SetModuleLoaderFunc(rt, NULL, retired_loader, NULL);
+    JSContext *ctx = JS_NewContext(rt);
+    eval_module(ctx, "import \"retired:main\";", "retired:entry");
+    eval_module(ctx, "import \"live\";", "entry");
+    assert(4 == JS_FreeRetiredModules(ctx, is_retired, NULL, 1));
+    assert(0 == JS_FreeRetiredModules(ctx, is_retired, NULL, 1));
+    assert(42 == eval_int(ctx, "answer()"));
+    assert(1 == eval_int(ctx, "chain.leaf.x"));
+    assert(2 == eval_int(ctx, "y"));
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+// A module value the caller holds keeps its module unless the caller counts
+// it in |owned_references|.
+static void free_retired_modules_owned_references(void)
+{
+    static const char code[] = "export const x = 1;";
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue mod = JS_Eval(ctx, code, strlen(code), "retired:held",
+                          JS_EVAL_TYPE_MODULE|JS_EVAL_FLAG_COMPILE_ONLY);
+    assert(JS_IsModule(mod));
+    assert(0 == JS_FreeRetiredModules(ctx, is_retired, NULL, 1));
+    assert(1 == JS_FreeRetiredModules(ctx, is_retired, NULL, 2));
+    JS_FreeValue(ctx, mod);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 struct rejection_counts {
     int reject_count;
     int handle_count;
@@ -2838,6 +2926,8 @@ int main(void)
     module_serde();
     module_pending_await();
     module_value_ownership();
+    free_retired_modules();
+    free_retired_modules_owned_references();
     module_unhandled_rejection();
     dynamic_import_sync_ok();
     dynamic_import_sync_missing();
