@@ -1,6 +1,6 @@
 import * as std from "qjs:std";
 import * as os from "qjs:os";
-import { assert } from  "./assert.js";
+import { assert, assertThrows } from  "./assert.js";
 
 const isWin = os.platform === 'win32';
 const isCygwin = os.platform === 'cygwin';
@@ -281,6 +281,8 @@ function test_os_exec()
 
     ret = os.exec(["/bin/sh", "-c", "exit 1"], { usePath: false });
     assert(ret, 1);
+
+    assertThrows(TypeError, () => os.exec(["true"], { env: null }));
 
     fds = os.pipe();
     pid = os.exec(["sh", "-c", "echo $FOO"], {
