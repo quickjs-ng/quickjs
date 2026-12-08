@@ -1295,6 +1295,21 @@ JS_EXTERN JSValue JS_GetImportMeta(JSContext *ctx, JSModuleDef *m);
 JS_EXTERN JSAtom JS_GetModuleName(JSContext *ctx, JSModuleDef *m);
 JS_EXTERN JSValue JS_GetModuleNamespace(JSContext *ctx, JSModuleDef *m);
 
+// Free the modules of |ctx| that |is_retired| selects by name, for hosts that
+// reload code under new module names. A selected module is only freed when it
+// is unlinked, linked or evaluated, has no pending async evaluation, has at
+// most |owned_references| references and no remaining module imports it,
+// awaits it or uses it as its cycle root. The module list of |ctx| holds one
+// reference; add one for each module value the caller still holds, such as
+// the result of a JS_EVAL_FLAG_COMPILE_ONLY eval that was not passed to
+// JS_EvalFunction(). JSModuleDef pointers to a freed module dangle. Returns
+// the number of modules freed, or 0 without freeing anything when an
+// allocation fails or a namespace export cannot be resolved.
+JS_EXTERN size_t JS_FreeRetiredModules(JSContext *ctx,
+                                       bool (*is_retired)(const char *module_name,
+                                                          void *opaque),
+                                       void *opaque, int owned_references);
+
 /* associate a JSValue to a C module */
 JS_EXTERN int JS_SetModulePrivateValue(JSContext *ctx, JSModuleDef *m, JSValue val);
 JS_EXTERN JSValue JS_GetModulePrivateValue(JSContext *ctx, JSModuleDef *m);
