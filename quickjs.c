@@ -40062,6 +40062,8 @@ static int BC_add_object_ref1(BCReaderState *s, JSObject *p)
                             sizeof(s->objects[0]),
                             &s->objects_size, s->objects_count + 1))
             return -1;
+        if (p)
+            js_dup(JS_MKPTR(JS_TAG_OBJECT, p));
         s->objects[s->objects_count++] = p;
     }
     return 0;
@@ -40445,6 +40447,8 @@ static JSValue JS_ReadObjectTag(BCReaderState *s)
     int ret;
 
     obj = JS_NewObject(ctx);
+    if (JS_IsException(obj))
+        goto fail;
     if (BC_add_object_ref(s, obj))
         goto fail;
     if (bc_get_leb128(s, &prop_count))
@@ -40485,6 +40489,8 @@ static JSValue JS_ReadArray(BCReaderState *s, int tag)
     bool is_template;
 
     obj = JS_NewArray(ctx);
+    if (JS_IsException(obj))
+        goto fail;
     if (BC_add_object_ref(s, obj))
         goto fail;
     is_template = (tag == BC_TAG_TEMPLATE_OBJECT);
@@ -40557,7 +40563,7 @@ static JSValue JS_ReadTypedArray(BCReaderState *s)
     if (JS_IsException(obj))
         goto fail;
     if (s->allow_reference) {
-        s->objects[idx] = JS_VALUE_GET_OBJ(obj);
+        s->objects[idx] = JS_VALUE_GET_OBJ(js_dup(obj));
     }
     JS_FreeValue(ctx, array_buffer);
     return obj;
@@ -40950,6 +40956,10 @@ static void bc_reader_free(BCReaderState *s)
             JS_FreeAtom(s->ctx, s->idx_to_atom[i]);
         }
         js_free(s->ctx, s->idx_to_atom);
+    }
+    for(i = 0; i < s->objects_count; i++) {
+        if (s->objects[i])
+            JS_FreeValue(s->ctx, JS_MKPTR(JS_TAG_OBJECT, s->objects[i]));
     }
     js_free(s->ctx, s->objects);
 }
