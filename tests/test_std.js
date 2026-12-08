@@ -299,6 +299,15 @@ function test_os_exec()
     assert(status & 0x7f, 0); /* exited */
     assert(status >> 8, 0); /* exit code */
 
+    // dropping privileges needs root
+    if (os.exec(["sh", "-c", "test $(id -u) = 0"]) === 0) {
+        ret = os.exec(["sh", "-c", "test $(id -u):$(id -g) = 65534:65534"], {
+            uid: 65534,
+            gid: 65534,
+        });
+        assert(ret, 0);
+    }
+
     pid = os.exec(["cat"], { block: false } );
     assert(pid >= 0);
     os.kill(pid, os.SIGTERM);
