@@ -2827,6 +2827,54 @@ static void regexp_class_strings_bytecode(void)
     }
 }
 
+// creating the out of memory exception must not run a GC cycle: the
+// allocation that failed can come from free_object(), see reset_weak_ref()
+static void out_of_memory_exception_runs_no_gc(void)
+{
+    static const char setup_code[] =
+        "var cycle = {};\n"
+        "cycle.self = cycle;\n"
+        "globalThis.probe = new WeakRef(cycle);\n"
+        "cycle = null;\n"
+        "globalThis.alive = () => probe.deref() !== undefined;\n"
+        "globalThis.grow = (n) => { 'x'.repeat(n); };\n"
+        "grow(1);\n";
+    JSValue global_object, alive, grow, size, ret;
+    JSMemoryUsage stats;
+    JSRuntime *rt;
+    JSContext *ctx;
+
+    rt = new_runtime();
+    JS_SetGCThreshold(rt, (size_t)-1);
+    ctx = JS_NewContext(rt);
+    ret = eval(ctx, setup_code);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    global_object = JS_GetGlobalObject(ctx);
+    alive = JS_GetPropertyStr(ctx, global_object, "alive");
+    grow = JS_GetPropertyStr(ctx, global_object, "grow");
+    assert(JS_IsFunction(ctx, grow));
+    size = JS_NewInt32(ctx, 100000);
+    // over the GC threshold, with room for the exception but not the string
+    JS_ComputeMemoryUsage(rt, &stats);
+    JS_SetGCThreshold(rt, 0);
+    JS_SetMemoryLimit(rt, (size_t)stats.malloc_size + 4096);
+    ret = JS_Call(ctx, grow, JS_UNDEFINED, 1, (JSValueConst *)&size);
+    JS_SetMemoryLimit(rt, 0);
+    JS_SetGCThreshold(rt, (size_t)-1);
+    assert(JS_IsException(ret));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    // the unreachable cycle is still there: nothing was collected
+    ret = JS_Call(ctx, alive, JS_UNDEFINED, 0, NULL);
+    assert(JS_ToBool(ctx, ret) == 1);
+    JS_FreeValue(ctx, ret);
+    JS_FreeValue(ctx, grow);
+    JS_FreeValue(ctx, alive);
+    JS_FreeValue(ctx, global_object);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
     cfunctions();
@@ -2882,5 +2930,6 @@ int main(void)
     string_hash_8_and_16_bits();
     random_bytes();
     regexp_class_strings_bytecode();
+    out_of_memory_exception_runs_no_gc();
     return 0;
 }
