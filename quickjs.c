@@ -22473,6 +22473,18 @@ typedef enum JSParseExportEnum {
     JS_PARSE_EXPORT_DEFAULT,
 } JSParseExportEnum;
 
+// atom -> index of the first element with that name in global_vars[] or
+// closure_var[], updated from the array before each lookup
+typedef struct JSNameIndex {
+    struct {
+        JSAtom atom;
+        int idx; // -1 = empty
+    } *htab;
+    int size; // power of two, 0 = not built
+    int count; // number of indexed elements
+    int n_special; // number of indexed _var_, _arg_var_ and _with_ names
+} JSNameIndex;
+
 typedef struct JSFunctionDef {
     JSContext *ctx;
     struct JSFunctionDef *parent;
@@ -22553,6 +22565,7 @@ typedef struct JSFunctionDef {
     int global_var_count;
     int global_var_size;
     JSGlobalVar *global_vars;
+    JSNameIndex global_vars_index;
 
     DynBuf byte_code;
     int last_opcode_pos; /* -1 if no last opcode */
@@ -22571,6 +22584,7 @@ typedef struct JSFunctionDef {
     int closure_var_count;
     int closure_var_size;
     JSClosureVar *closure_var;
+    JSNameIndex closure_var_index;
 
     JumpSlot *jump_slots;
     int jump_size;
@@ -24448,6 +24462,97 @@ static int find_var_htab(JSFunctionDef *fd, JSAtom var_name)
     return -1; // pacify compiler
 }
 
+static void name_index_free(JSContext *ctx, JSNameIndex *ni)
+{
+    js_free_rt(ctx->rt, ni->htab);
+    memset(ni, 0, sizeof(*ni));
+}
+
+// index elements [ni->count, count) of an array whose elements have a
+// JSAtom at name_offset; false means the caller must scan the array
+static bool name_index_sync(JSContext *ctx, JSNameIndex *ni, const void *base,
+                            size_t elem_size, size_t name_offset, int count)
+{
+    uint32_t h, m;
+    int i, size;
+
+    if (count < ni->count)
+        name_index_free(ctx, ni);
+    if (ni->size == 0 && count < 32)
+        return false;
+    if (count * 2 > ni->size) {
+        size = 64;
+        while (size < count * 4)
+            size *= 2;
+        js_free_rt(ctx->rt, ni->htab);
+        ni->htab = js_malloc_rt(ctx->rt, size * sizeof(*ni->htab));
+        if (!ni->htab) {
+            memset(ni, 0, sizeof(*ni));
+            return false;
+        }
+        for (i = 0; i < size; i++)
+            ni->htab[i].idx = -1;
+        ni->size = size;
+        ni->count = 0;
+        ni->n_special = 0;
+    }
+    m = ni->size - 1;
+    for (i = ni->count; i < count; i++) {
+        JSAtom atom = *(const JSAtom *)((const uint8_t *)base +
+                                        i * elem_size + name_offset);
+        if (atom == JS_ATOM__var_ || atom == JS_ATOM__arg_var_ ||
+            atom == JS_ATOM__with_)
+            ni->n_special++;
+        for (h = hash32(atom); ni->htab[h & m].idx >= 0; h++) {
+            if (ni->htab[h & m].atom == atom)
+                goto next;
+        }
+        ni->htab[h & m].atom = atom;
+        ni->htab[h & m].idx = i;
+    next: ;
+    }
+    ni->count = count;
+    return true;
+}
+
+static int name_index_find(JSNameIndex *ni, JSAtom atom)
+{
+    uint32_t h, m = ni->size - 1;
+
+    for (h = hash32(atom); ni->htab[h & m].idx >= 0; h++) {
+        if (ni->htab[h & m].atom == atom)
+            return ni->htab[h & m].idx;
+    }
+    return -1;
+}
+
+static bool global_vars_index_sync(JSContext *ctx, JSFunctionDef *fd)
+{
+    return name_index_sync(ctx, &fd->global_vars_index, fd->global_vars,
+                           sizeof(fd->global_vars[0]),
+                           offsetof(JSGlobalVar, var_name), fd->global_var_count);
+}
+
+static bool closure_var_index_sync(JSContext *ctx, JSFunctionDef *fd)
+{
+    return name_index_sync(ctx, &fd->closure_var_index, fd->closure_var,
+                           sizeof(fd->closure_var[0]),
+                           offsetof(JSClosureVar, var_name), fd->closure_var_count);
+}
+
+// where a scan of closure_var[] for var_name can start: the first match if
+// there is no _var_, _arg_var_ or _with_ entry, else 0
+static int closure_var_scan_start(JSContext *ctx, JSFunctionDef *fd,
+                                  JSAtom var_name)
+{
+    int idx;
+
+    if (!closure_var_index_sync(ctx, fd) || fd->closure_var_index.n_special)
+        return 0;
+    idx = name_index_find(&fd->closure_var_index, var_name);
+    return idx < 0 ? fd->closure_var_count : idx;
+}
+
 /* return the variable index or -1 if not found,
    add ARGUMENT_VAR_OFFSET for argument variables */
 static int find_arg(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
@@ -24528,9 +24633,14 @@ static int find_var_in_child_scope(JSContext *ctx, JSFunctionDef *fd,
 }
 
 
-static JSGlobalVar *find_global_var(JSFunctionDef *fd, JSAtom name)
+static JSGlobalVar *find_global_var(JSContext *ctx, JSFunctionDef *fd,
+                                    JSAtom name)
 {
     int i;
+    if (global_vars_index_sync(ctx, fd)) {
+        i = name_index_find(&fd->global_vars_index, name);
+        return i < 0 ? NULL : &fd->global_vars[i];
+    }
     for(i = 0; i < fd->global_var_count; i++) {
         JSGlobalVar *hf = &fd->global_vars[i];
         if (hf->var_name == name)
@@ -24540,9 +24650,10 @@ static JSGlobalVar *find_global_var(JSFunctionDef *fd, JSAtom name)
 
 }
 
-static JSGlobalVar *find_lexical_global_var(JSFunctionDef *fd, JSAtom name)
+static JSGlobalVar *find_lexical_global_var(JSContext *ctx, JSFunctionDef *fd,
+                                            JSAtom name)
 {
-    JSGlobalVar *hf = find_global_var(fd, name);
+    JSGlobalVar *hf = find_global_var(ctx, fd, name);
     if (hf && hf->is_lexical)
         return hf;
     else
@@ -24562,7 +24673,7 @@ static int find_lexical_decl(JSContext *ctx, JSFunctionDef *fd, JSAtom name,
     }
 
     if (fd->is_eval && fd->eval_type == JS_EVAL_TYPE_GLOBAL) {
-        if (find_lexical_global_var(fd, name))
+        if (find_lexical_global_var(ctx, fd, name))
             return GLOBAL_VAR_OFFSET;
     }
     return -1;
@@ -24833,7 +24944,7 @@ static int define_var(JSParseState *s, JSFunctionDef *fd, JSAtom name,
 
         if (fd->is_global_var) {
             JSGlobalVar *hf;
-            hf = find_global_var(fd, name);
+            hf = find_global_var(ctx, fd, name);
             if (hf && is_child_scope(ctx, fd, hf->scope_level,
                                      fd->scope_level)) {
                 return js_parse_error(s, "invalid redefinition of global identifier");
@@ -24885,7 +24996,7 @@ static int define_var(JSParseState *s, JSFunctionDef *fd, JSAtom name,
         }
         if (fd->is_global_var) {
             JSGlobalVar *hf;
-            hf = find_global_var(fd, name);
+            hf = find_global_var(ctx, fd, name);
             if (hf && hf->is_lexical && hf->scope_level == fd->scope_level &&
                 fd->eval_type == JS_EVAL_TYPE_MODULE) {
                 goto invalid_lexical_redefinition;
@@ -33390,6 +33501,8 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
     }
     js_free(ctx, fd->vars);
     js_free(ctx, fd->vars_htab); // XXX can probably be freed earlier?
+    name_index_free(ctx, &fd->global_vars_index);
+    name_index_free(ctx, &fd->closure_var_index);
     for(i = 0; i < fd->arg_count; i++) {
         JS_FreeAtom(ctx, fd->args[i].var_name);
     }
@@ -33946,6 +34059,8 @@ static int find_closure_var(JSContext *ctx, JSFunctionDef *s,
                             JSAtom var_name)
 {
     int i;
+    if (closure_var_index_sync(ctx, s))
+        return name_index_find(&s->closure_var_index, var_name);
     for(i = 0; i < s->closure_var_count; i++) {
         JSClosureVar *cv = &s->closure_var[i];
         if (cv->var_name == var_name)
@@ -34453,7 +34568,8 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
         fd = s;
     if (var_idx < 0 && fd->is_eval) {
         int idx1;
-        for (idx1 = 0; idx1 < fd->closure_var_count; idx1++) {
+        for (idx1 = closure_var_scan_start(ctx, fd, var_name);
+             idx1 < fd->closure_var_count; idx1++) {
             JSClosureVar *cv = &fd->closure_var[idx1];
             if (var_name == cv->var_name) {
                 if (fd != s) {
@@ -35281,7 +35397,8 @@ static void instantiate_hoisted_definitions(JSContext *ctx, JSFunctionDef *s, Dy
            enclosing variables */
         /* If the outer function has a variable environment,
            create a property for the variable there */
-        for(idx = 0; idx < s->closure_var_count; idx++) {
+        for(idx = closure_var_scan_start(ctx, s, hf->var_name);
+            idx < s->closure_var_count; idx++) {
             JSClosureVar *cv = &s->closure_var[idx];
             if (cv->var_name == hf->var_name) {
                 has_closure = 2;
@@ -35477,7 +35594,8 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
         int flags;
 
         /* check if global variable (XXX: simplify) */
-        for(idx = 0; idx < s->closure_var_count; idx++) {
+        for(idx = closure_var_scan_start(ctx, s, hf->var_name);
+            idx < s->closure_var_count; idx++) {
             JSClosureVar *cv = &s->closure_var[idx];
             if (cv->var_name == hf->var_name) {
                 if (s->eval_type == JS_EVAL_TYPE_DIRECT &&
@@ -37811,7 +37929,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
     if (fd->is_eval && fd->eval_type == JS_EVAL_TYPE_MODULE &&
         (func_type == JS_PARSE_FUNC_STATEMENT || func_type == JS_PARSE_FUNC_VAR)) {
         JSGlobalVar *hf;
-        hf = find_global_var(fd, func_name);
+        hf = find_global_var(ctx, fd, func_name);
         /* XXX: should check scope chain */
         if (hf && hf->scope_level == fd->scope_level) {
             js_parse_error(s, "invalid redefinition of global identifier in module code");
@@ -37837,7 +37955,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
             /* avoid creating a lexical variable in the global
                scope. XXX: check annex B */
             JSGlobalVar *hf;
-            hf = find_global_var(fd, func_name);
+            hf = find_global_var(ctx, fd, func_name);
             /* XXX: should check scope chain */
             if (hf && hf->scope_level == fd->scope_level) {
                 js_parse_error(s, "invalid redefinition of global identifier");
