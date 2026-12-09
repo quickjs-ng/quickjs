@@ -2827,6 +2827,51 @@ static void regexp_class_strings_bytecode(void)
     }
 }
 
+static void finalization_registry_job_oom(void)
+{
+    static const char setup_code[] =
+        "globalThis.calls = 0;\n"
+        "globalThis.registry = new FinalizationRegistry(() => { calls++; });\n"
+        "globalThis.targets = [{}, {}];\n"
+        "registry.register(targets[0], 0);\n"
+        "registry.register(targets[1], 1);\n"
+        "globalThis.drop = (i) => { targets[i] = null; };\n";
+    JSValue global_object, func, arg, ret;
+    JSContext *ctx, *job_ctx;
+    JSRuntime *rt;
+
+    rt = new_runtime();
+    ctx = JS_NewContext(rt);
+    ret = eval(ctx, setup_code);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    global_object = JS_GetGlobalObject(ctx);
+    func = JS_GetPropertyStr(ctx, global_object, "drop");
+    assert(JS_IsFunction(ctx, func));
+
+    /* no memory for the cleanup job of the first target: nothing is thrown or queued */
+    arg = JS_NewInt32(ctx, 0);
+    JS_SetMemoryLimit(rt, 1);
+    ret = JS_Call(ctx, func, JS_UNDEFINED, 1, (JSValueConst *)&arg);
+    JS_SetMemoryLimit(rt, 0);
+    assert(JS_IsUndefined(ret));
+    assert(!JS_HasException(ctx));
+    assert(!JS_IsJobPending(rt));
+
+    arg = JS_NewInt32(ctx, 1);
+    ret = JS_Call(ctx, func, JS_UNDEFINED, 1, (JSValueConst *)&arg);
+    assert(JS_IsUndefined(ret));
+    assert(JS_ExecutePendingJob(rt, &job_ctx) == 1);
+    assert(!JS_IsJobPending(rt));
+    ret = JS_GetPropertyStr(ctx, global_object, "calls");
+    assert(JS_VALUE_GET_TAG(ret) == JS_TAG_INT && JS_VALUE_GET_INT(ret) == 1);
+
+    JS_FreeValue(ctx, func);
+    JS_FreeValue(ctx, global_object);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
     cfunctions();
@@ -2882,5 +2927,6 @@ int main(void)
     string_hash_8_and_16_bits();
     random_bytes();
     regexp_class_strings_bytecode();
+    finalization_registry_job_oom();
     return 0;
 }
