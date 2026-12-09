@@ -8213,9 +8213,9 @@ JSValue JS_GetException(JSContext *ctx)
     return val;
 }
 
-/* Take the pending exception to turn it into a promise rejection or to
-   wrap it in another error. An uncatchable exception must reach the host
-   instead, so it is left pending and JS_EXCEPTION is returned. */
+// Take the pending exception to turn it into a promise rejection or to
+// wrap it in another error. An uncatchable exception must reach the host
+// instead, so it is left pending and JS_EXCEPTION is returned.
 static JSValue js_get_catchable_exception(JSContext *ctx)
 {
     if (unlikely(JS_IsUncatchableError(ctx->rt->current_exception)))
@@ -22013,8 +22013,8 @@ static int js_async_generator_await(JSContext *ctx,
     return -1;
 }
 
-/* Unlink the request at the head of the queue without settling it: the
-   uncatchable exception that ended it goes to the host instead. */
+// Unlink the request at the head of the queue without settling it: the
+// uncatchable exception that ended it goes to the host instead.
 static void js_async_generator_drop_request(JSContext *ctx,
                                             JSAsyncGeneratorData *s)
 {
@@ -32400,8 +32400,8 @@ static JSValue js_finish_dynamic_import_job(JSContext *ctx,
     resolve = JS_GetProperty(ctx, token, JS_ATOM_resolve);
     reject = JS_GetProperty(ctx, token, JS_ATOM_reject);
     if (JS_IsUncatchableError(exception)) {
-        /* do not reject: leave it to the host, like
-           js_get_catchable_exception() */
+        // do not reject: leave it to the host, like
+        // js_get_catchable_exception()
         ret = JS_Throw(ctx, js_dup(exception));
     } else if (JS_IsException(promise)) {
         ret = JS_Call(ctx, reject, JS_UNDEFINED, 1, &exception);
@@ -32505,9 +32505,9 @@ static int js_execute_sync_module(JSContext *ctx, JSModuleDef *m,
                                   JSValue *pvalue);
 static void js_promise_set_handled(JSContext *ctx, JSValueConst promise);
 
-/* An uncatchable evaluation error goes to the host instead of rejecting
-   the module's promise, like js_get_catchable_exception(). The promise is
-   dropped so that a later import rethrows the error. */
+// An uncatchable evaluation error goes to the host instead of rejecting
+// the module's promise, like js_get_catchable_exception(). The promise is
+// dropped so that a later import rethrows the error.
 static JSValue js_module_throw_uncatchable(JSContext *ctx, JSModuleDef *m,
                                            JSValue error)
 {

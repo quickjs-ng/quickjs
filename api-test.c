@@ -2671,8 +2671,8 @@ static void string_hash_8_and_16_bits(void)
     JS_FreeRuntime(rt);
 }
 
-/* A native callback throws a preallocated uncatchable Error. Internal
-   promise rejection must not turn that into a catchable rejection. */
+// A native callback throws a preallocated uncatchable Error. Internal
+// promise rejection must not turn that into a catchable rejection.
 struct uncatch_promise_state {
     int mode; /* 0 uncatchable, 1 Error, 2 RangeError */
     JSValue terminal;
@@ -2827,10 +2827,10 @@ static void uncatchable_promise_rejection(void)
 
     /* #811: reactions and async resumption already propagate. */
     uncatch_promise_route("reaction", reaction);
-    /* async-await's success marker is the function's fulfillment, which must
-       not run; the inner catch must not run either. Ordinary errors are
-       caught inside the function and then fulfill. The route helper expects
-       ordinary caught=1 success=1, which matches that. */
+    // async-await's success marker is the function's fulfillment, which must
+    // not run; the inner catch must not run either. Ordinary errors are
+    // caught inside the function and then fulfill. The route helper expects
+    // ordinary caught=1 success=1, which matches that.
     uncatch_promise_route("await", await_resume);
 
     /* Same runtime remains usable after the host consumes the exception. */
@@ -3040,12 +3040,12 @@ static void regexp_class_strings_bytecode(void)
     }
 }
 
-/* Native paths that catch a pending exception must leave an uncatchable
-   one for the host. Each case runs twice: with E = InternalError, which is
-   uncatchable, nothing may run the script's catch (mark(0)) or success
-   (mark(2)) handlers and the error must reach the host. With E = Error, the
-   control, both handlers run once. 'after' runs once the host has taken
-   the error and must mark(1). */
+// Native paths that catch a pending exception must leave an uncatchable
+// one for the host. Each case runs twice: with E = InternalError, which is
+// uncatchable, nothing may run the script's catch (mark(0)) or success
+// (mark(2)) handlers and the error must reach the host. With E = Error, the
+// control, both handlers run once. 'after' runs once the host has taken
+// the error and must mark(1).
 struct uncatchable_state {
     int caught, after, success;
 };
