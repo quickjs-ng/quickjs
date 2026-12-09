@@ -54913,11 +54913,12 @@ static JSValue js_set_difference(JSContext *ctx, JSValueConst this_val,
             JS_FreeValue(ctx, item);
         }
     } else {
-        iter = js_create_map_iterator(ctx, this_val, 0, NULL, MAGIC_SET);
-        if (JS_IsException(iter))
-            goto exception;
-        newset = js_map_constructor(ctx, JS_UNDEFINED, 0, NULL, MAGIC_SET);
+        // iterate over a copy of the receiver: has() may mutate it
+        newset = js_map_constructor(ctx, JS_UNDEFINED, 1, &this_val, MAGIC_SET);
         if (JS_IsException(newset))
+            goto exception;
+        iter = js_create_map_iterator(ctx, newset, 0, NULL, MAGIC_SET);
+        if (JS_IsException(iter))
             goto exception;
         t = JS_GetOpaque(newset, JS_CLASS_SET);
         for (;;) {
@@ -54928,23 +54929,14 @@ static JSValue js_set_difference(JSContext *ctx, JSValueConst this_val,
                 break;
             rv = JS_Call(ctx, has, setlike, 1, vc(&item));
             ok = JS_ToBoolFree(ctx, rv); // returns -1 if rv is JS_EXCEPTION
-            if (ok == 0) {
-                item = map_normalize_key(ctx, item);
-                h = map_hash_key(ctx, item);
-                if (map_find_record_hash(ctx, t, item, h)) {
-                    JS_FreeValue(ctx, item); // no duplicates
-                } else if ((mr = map_add_record(ctx, t, item, h))) {
-                    JS_FreeValue(ctx, item);
-                    mr->value = JS_UNDEFINED;
-                } else {
-                    JS_FreeValue(ctx, item);
-                    goto exception;
-                }
-            } else {
-                JS_FreeValue(ctx, item);
-                if (ok < 0)
-                    goto exception;
+            if (ok > 0) {
+                mr = map_find_record(ctx, t, item);
+                if (mr)
+                    map_delete_record(ctx->rt, t, mr);
             }
+            JS_FreeValue(ctx, item);
+            if (ok < 0)
+                goto exception;
         }
     }
     goto fini;
