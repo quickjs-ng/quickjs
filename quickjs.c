@@ -57903,8 +57903,16 @@ static double set_date_fields(double fields[minimum_length(7)], int is_local) {
 
     /* adjust for local time and clip */
     if (is_local) {
-        int64_t ti = tv < INT64_MIN ? INT64_MIN : tv >= 0x1p63 ? INT64_MAX : (int64_t)tv;
-        tv += getTimezoneOffset(ti) * 60000;
+        // UTC(t): use the offset at the resulting instant, not at t read as
+        // UTC. A repeated local time takes the earlier instant, a skipped one
+        // the offset from before the transition.
+        int64_t ti = tv < -0x1p62 ? -0x1p62 : tv > 0x1p62 ? 0x1p62 : (int64_t)tv;
+        int o1 = getTimezoneOffset(ti - 86400000);
+        int o2 = getTimezoneOffset(ti + 86400000);
+        if (o1 != o2 && getTimezoneOffset(ti + o1 * 60000LL) != o1 &&
+            getTimezoneOffset(ti + o2 * 60000LL) == o2)
+            o1 = o2;
+        tv += o1 * 60000;
     }
     d = time_clip(tv);
 out:
