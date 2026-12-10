@@ -1562,6 +1562,12 @@ static JSValue JS_NewObjectProtoList(JSContext *ctx, JSValueConst proto,
 
 static void js_set_uncatchable_error(JSValueConst val, bool flag);
 
+/* true while the pending exception is one script cannot catch (interrupt, out of memory) */
+static inline bool js_uncatchable_pending(JSContext *ctx)
+{
+    return JS_IsUncatchableError(ctx->rt->current_exception);
+}
+
 static JSValue js_new_callsite(JSContext *ctx, JSCallSiteData *csd);
 static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFrame *sf);
 static void js_new_callsite_data2(JSContext *ctx, JSCallSiteData *csd, const char *filename, int line_num, int col_num);
@@ -8871,6 +8877,13 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
     } else {
         return 0;
     }
+}
+
+/* JS_EXCEPTION came back with nothing thrown: a catch clause must not receive JS_UNINITIALIZED */
+static no_inline void js_throw_missing_exception(JSContext *ctx)
+{
+    if (!JS_HasException(ctx) && !js_uncatchable_pending(ctx))
+        JS_ThrowInternalError(ctx, "exception without a value");
 }
 
 /* return -1 (exception) or true/false */
@@ -18297,8 +18310,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         not_a_function:
             return JS_ThrowTypeErrorNotAFunction(caller_ctx);
         }
-        return call_func(caller_ctx, func_obj, this_obj, argc,
-                         argv, flags);
+        ret_val = call_func(caller_ctx, func_obj, this_obj, argc,
+                            argv, flags);
+        if (unlikely(JS_IsException(ret_val)))
+            js_throw_missing_exception(caller_ctx);
+        return ret_val;
     }
     b = p->u.func.function_bytecode;
 
@@ -21105,6 +21121,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         }
     }
  exception:
+    if (unlikely(JS_IsUninitialized(rt->current_exception))) {
+        sf->cur_pc = pc;
+        js_throw_missing_exception(ctx);
+    }
     if (needs_backtrace(rt->current_exception)
     || JS_IsUndefined(ctx->error_back_trace)) {
         sf->cur_pc = pc;
