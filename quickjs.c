@@ -57850,6 +57850,11 @@ static double time_clip(double t) {
 
 /* The spec mandates the use of 'double' and it specifies the order
    of the operations */
+static int64_t date_clamp_time(double tv)
+{
+    return tv < INT64_MIN ? INT64_MIN : tv >= 0x1p63 ? INT64_MAX : (int64_t)tv;
+}
+
 static double set_date_fields(double fields[minimum_length(7)], int is_local) {
     double y, m, dt, ym, mn, day, h, s, milli, time, tv;
     int yi, mi, i;
@@ -57903,8 +57908,30 @@ static double set_date_fields(double fields[minimum_length(7)], int is_local) {
 
     /* adjust for local time and clip */
     if (is_local) {
-        int64_t ti = tv < INT64_MIN ? INT64_MIN : tv >= 0x1p63 ? INT64_MAX : (int64_t)tv;
-        tv += getTimezoneOffset(ti) * 60000;
+        /* 21.4.1.26 UTC(t): use the offset in force at the resulting
+           instant, not at the local fields read as UTC. Take the offsets
+           a day before and after, keep the candidates whose own offset
+           agrees: both (repeated time) takes the earlier one, none
+           (skipped time) uses the offset before the transition. */
+        double t1, t2;
+        int o1, o2;
+        int ok1, ok2;
+        o1 = getTimezoneOffset(date_clamp_time(tv - 86400000.0));
+        o2 = getTimezoneOffset(date_clamp_time(tv + 86400000.0));
+        t1 = tv + o1 * 60000.0;
+        if (o1 == o2) {
+            tv = t1;
+        } else {
+            t2 = tv + o2 * 60000.0;
+            ok1 = getTimezoneOffset(date_clamp_time(t1)) == o1;
+            ok2 = getTimezoneOffset(date_clamp_time(t2)) == o2;
+            if (ok1 && ok2)
+                tv = t1 < t2 ? t1 : t2;
+            else if (ok2)
+                tv = t2;
+            else
+                tv = t1;
+        }
     }
     d = time_clip(tv);
 out:
