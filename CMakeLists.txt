@@ -42,6 +42,14 @@ xoption(QJS_ENABLE_TSAN "Enable ThreadSanitizer (TSan)" OFF)
 xoption(QJS_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer (UBSan)" OFF)
 xoption(QJS_ENABLE_GC_STRESS "Force a full GC before every allocation (GC stress test)" OFF)
 xoption(QJS_ENABLE_REF_COUNT_SATURATION "Pin reference counts at INT_MAX instead of overflowing (leaks the object)" OFF)
+# build only the engine library, no threads, Atomics or quickjs-libc
+xoption(QJS_FREERTOS "Build the qjs library for FreeRTOS" OFF)
+if(QJS_FREERTOS AND QJS_ENABLE_INSTALL)
+    message(FATAL_ERROR "QJS_FREERTOS and QJS_ENABLE_INSTALL are mutually exclusive")
+endif()
+if(QJS_FREERTOS AND QJS_BUILD_LIBC)
+    message(FATAL_ERROR "QJS_FREERTOS and QJS_BUILD_LIBC are mutually exclusive")
+endif()
 
 # Used to properly define JS_LIBC_EXTERN.
 add_compile_definitions(QUICKJS_NG_BUILD)
@@ -297,10 +305,12 @@ endif()
 if(WATCHOS)
     list(APPEND qjs_defines _WATCHOS)
 endif()
+if(NOT QJS_FREERTOS)
 list(APPEND qjs_libs ${CMAKE_DL_LIBS})
 find_package(Threads)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "WASI")
     list(APPEND qjs_libs ${CMAKE_THREAD_LIBS_INIT})
+endif()
 endif()
 
 add_library(qjs ${qjs_sources})
@@ -310,6 +320,12 @@ target_include_directories(qjs PUBLIC
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_link_libraries(qjs PUBLIC ${qjs_libs})
+if(QJS_FREERTOS)
+    if(NOT TARGET freertos_kernel)
+        message(FATAL_ERROR "QJS_FREERTOS: add FreeRTOS before QuickJS")
+    endif()
+    target_link_libraries(qjs PRIVATE freertos_kernel)
+endif()
 
 # Pass a compiler definition so that Windows gets its declspec's right.
 get_target_property(QJS_LIB_TYPE qjs TYPE)
@@ -337,7 +353,7 @@ if(WIN32)
     )
 endif()
 
-if(NOT QJS_BUILD_LIBC)
+if(NOT QJS_BUILD_LIBC AND NOT QJS_FREERTOS)
     add_library(qjs-libc STATIC quickjs-libc.c)
     target_compile_definitions(qjs-libc PRIVATE ${qjs_defines})
     target_link_libraries(qjs-libc PRIVATE ${qjs_libs} qjs)
@@ -361,6 +377,8 @@ if(EMSCRIPTEN)
     target_link_libraries(qjs_wasm PRIVATE m)
 endif()
 
+
+if(NOT QJS_FREERTOS)
 
 # QuickJS bytecode compiler
 #
@@ -544,6 +562,8 @@ if(QJS_BUILD_EXAMPLES)
     # Loads fib.so which depends on symbols from libqjs.
     set_target_properties(test_fib PROPERTIES ENABLE_EXPORTS TRUE)
 endif()
+
+endif() # NOT QJS_FREERTOS
 
 # Install target
 #

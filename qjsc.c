@@ -153,7 +153,7 @@ static void dump_hex(FILE *f, const uint8_t *buf, size_t len)
 
 static void output_object_code(JSContext *ctx,
                                FILE *fo, JSValue obj, const char *c_name,
-                               bool load_only)
+                               const char *module_name, bool load_only)
 {
     uint8_t *out_buf;
     size_t out_buf_len;
@@ -171,7 +171,7 @@ static void output_object_code(JSContext *ctx,
         exit(1);
     }
 
-    namelist_add(&cname_list, c_name, NULL, load_only);
+    namelist_add(&cname_list, c_name, module_name, load_only);
 
     if (output_type == OUTPUT_RAW) {
         fwrite(out_buf, 1, out_buf_len, fo);
@@ -256,13 +256,44 @@ JSModuleDef *jsc_module_loader(JSContext *ctx,
         if (namelist_find(&cname_list, cname)) {
             find_unique_cname(cname, sizeof(cname));
         }
-        output_object_code(ctx, outfile, func_val, cname, true);
+        output_object_code(ctx, outfile, func_val, cname, module_name, true);
 
         /* the module is already referenced, so we must free it */
         m = JS_VALUE_GET_PTR(func_val);
         JS_FreeValue(ctx, func_val);
     }
     return m;
+}
+
+static bool module_compiled(const char *module_name)
+{
+    int i;
+    for(i = 0; i < cname_list.count; i++) {
+        const char *name = cname_list.array[i].short_name;
+        if (name && !strcmp(name, module_name))
+            return true;
+    }
+    return false;
+}
+
+// lets a custom module loader look up modules by name
+static void output_module_table(FILE *fo, const char *table_name)
+{
+    int i;
+    fprintf(fo, "struct qjsc_module {\n"
+                "  const char *name;\n"
+                "  const uint8_t *buf;\n"
+                "  uint32_t size;\n"
+                "};\n\n"
+                "const uint32_t %s_count = %d;\n\n"
+                "const struct qjsc_module %s[] = {\n",
+            table_name, cname_list.count, table_name);
+    for(i = 0; i < cname_list.count; i++) {
+        namelist_entry_t *e = &cname_list.array[i];
+        fprintf(fo, "  { \"%s\", %s, sizeof(%s) },\n",
+                e->short_name, e->name, e->name);
+    }
+    fprintf(fo, "};\n");
 }
 
 static void compile_file(JSContext *ctx, FILE *fo,
@@ -301,8 +332,12 @@ static void compile_file(JSContext *ctx, FILE *fo,
         js__pstrcpy(c_name, sizeof(c_name), c_name1);
     } else {
         get_c_name(c_name, sizeof(c_name), filename);
+        // an imported module may already have taken this name
+        if (namelist_find(&cname_list, c_name))
+            find_unique_cname(c_name, sizeof(c_name));
     }
-    output_object_code(ctx, fo, obj, c_name, false);
+    output_object_code(ctx, fo, obj, c_name,
+                       script_name ? script_name : filename, false);
     JS_FreeValue(ctx, obj);
 }
 
@@ -349,7 +384,8 @@ void help(void)
            "-p prefix   set the prefix of the generated C names\n"
            "-P          do not add default system modules\n"
            "-s          strip the source code, specify twice to also strip debug info\n"
-           "-S n        set the maximum stack size to 'n' bytes (default=%d)\n",
+           "-S n        set the maximum stack size to 'n' bytes (default=%d)\n"
+           "--module-table name  output a table of the compiled modules\n",
            JS_GetVersion(),
            JS_DEFAULT_STACK_SIZE);
     exit(1);
@@ -397,7 +433,7 @@ int main(int argc, char **argv)
 {
     int optind = 1;
     int i;
-    const char *out_filename, *cname, *script_name;
+    const char *out_filename, *cname, *script_name, *module_table;
     char cfilename[1024];
     FILE *fo;
     JSRuntime *rt;
@@ -409,6 +445,7 @@ int main(int argc, char **argv)
 
     out_filename = NULL;
     script_name = NULL;
+    module_table = NULL;
     output_type = OUTPUT_C;
     cname = NULL;
     module = -1;
@@ -445,6 +482,15 @@ int main(int argc, char **argv)
             if (opt == 'h' || opt == '?' || !strcmp(longopt, "help")) {
                 help();
                 continue;
+            }
+            if (!strcmp(longopt, "module-table")) {
+                if (!optarg) {
+                    if (optind >= argc)
+                        help();
+                    optarg = argv[optind++];
+                }
+                module_table = optarg;
+                break;
             }
             if (opt == 'b') {
                 output_type = OUTPUT_RAW;
@@ -554,6 +600,11 @@ int main(int argc, char **argv)
     if (optind >= argc)
         help();
 
+    if (module_table && output_type != OUTPUT_C) {
+        fprintf(stderr, "--module-table cannot be combined with -b or -e\n");
+        exit(1);
+    }
+
     if (!out_filename)
         out_filename = "out.c";
 
@@ -599,12 +650,18 @@ int main(int argc, char **argv)
     }
 
     for(i = 0; i < dynamic_module_list.count; i++) {
+        // also imported statically, don't output it twice
+        if (module_table && module_compiled(dynamic_module_list.array[i].name))
+            continue;
         if (!jsc_module_loader(ctx, dynamic_module_list.array[i].name, NULL)) {
             fprintf(stderr, "Could not load dynamic module '%s'\n",
                     dynamic_module_list.array[i].name);
             exit(1);
         }
     }
+
+    if (module_table)
+        output_module_table(fo, module_table);
 
     if (output_type == OUTPUT_C_MAIN) {
         fprintf(fo,

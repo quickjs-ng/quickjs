@@ -21,8 +21,8 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
  * THE SOFTWARE.
  */
-#ifndef LIST_H
-#define LIST_H
+#ifndef QUICKJS_LIST_H
+#define QUICKJS_LIST_H
 
 #ifndef NULL
 #include <stddef.h>
@@ -104,4 +104,4 @@ static inline int list_empty(struct list_head *el)
 } /* extern "C" { */
 #endif
 
-#endif /* LIST_H */
+#endif /* QUICKJS_LIST_H */

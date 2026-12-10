@@ -41,6 +41,14 @@
 #include <inttypes.h>
 #include <math.h>
 
+// newlib's inttypes.h only defines these when its own stdint.h was included;
+// some cross toolchains pick up the compiler's stdint.h instead
+#if defined(__NEWLIB__) && !defined(PRId64)
+#define PRId64 __PRI64(d)
+#define PRIu64 __PRI64(u)
+#define PRIx64 __PRI64(x)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -62,9 +70,13 @@ extern "C" {
 #include <windows.h>
 #include <process.h> // _beginthread
 #endif
-#if !defined(_WIN32) && !defined(EMSCRIPTEN) && !defined(__wasi__) && !defined(__DJGPP)
+#if !defined(_WIN32) && !defined(EMSCRIPTEN) && !defined(__wasi__) && !defined(__DJGPP) && !defined(QJS_FREERTOS)
 #include <errno.h>
 #include <pthread.h>
+#endif
+#ifdef QJS_FREERTOS
+#include "FreeRTOS.h"
+#include "task.h"
 #endif
 #if !defined(_WIN32)
 #include <fcntl.h>
@@ -892,7 +904,7 @@ static inline int js_exepath(char* buffer, size_t* size);
 
 /* Cross-platform threading APIs. */
 
-#if defined(EMSCRIPTEN) || defined(__wasi__) || defined(__DJGPP)
+#if defined(EMSCRIPTEN) || defined(__wasi__) || defined(__DJGPP) || defined(QJS_FREERTOS)
 
 #define JS_HAVE_THREADS 0
 
@@ -1859,9 +1871,25 @@ static inline uint64_t js__hrtime_ns(void) {
   result = (double) counter.QuadPart / scaled_freq;
   return (uint64_t) result;
 }
+#elif defined(QJS_FREERTOS)
+static inline uint64_t js__hrtime_ns(void) {
+    uint64_t ticks;
+    TimeOut_t t;
+
+    // portMAX_DELAY + 1 wraps around to 0 when TickType_t is 64 bits but
+    // that's okay because we don't expect timer overflows on such systems
+    // before the heat death of the universe anyway.
+    // xOverflowCount can be as small as a signed 8 bits value, so we have to
+    // be careful with integer promotion.
+    vTaskSetTimeOutState(&t);
+    ticks = (uint64_t)portMAX_DELAY + 1;
+    ticks *= (UBaseType_t)t.xOverflowCount;
+    ticks += t.xTimeOnEntering;
+    return ticks * (NANOSEC / configTICK_RATE_HZ);
+}
 #else
 static inline uint64_t js__hrtime_ns(void) {
-#ifdef __DJGPP
+#if defined(__DJGPP)
   struct timeval tv;
   if (gettimeofday(&tv, NULL))
     abort();
@@ -1877,6 +1905,9 @@ static inline uint64_t js__hrtime_ns(void) {
 }
 #endif
 
+// TODO(bnoordhuis) FreeRTOS has no wall clock so Date depends on the
+// application's _gettimeofday. Replace with an embedder callback: the embedder
+// registers it with QuickJS, QuickJS invokes it when it needs the current time.
 static inline int64_t js__gettimeofday_us(void) {
     struct timeval tv;
 #ifdef _WIN32
@@ -1949,6 +1980,9 @@ gen:
         len--;
     }
     return 0;
+#elif defined(QJS_FREERTOS)
+    (void)&p;
+    return -1; // platform has no standard entropy source
 #else
     ssize_t n;
     int fd;
