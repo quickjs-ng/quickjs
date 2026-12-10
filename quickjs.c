@@ -1562,6 +1562,12 @@ static JSValue JS_NewObjectProtoList(JSContext *ctx, JSValueConst proto,
 
 static void js_set_uncatchable_error(JSValueConst val, bool flag);
 
+/* true while the pending exception is one script cannot catch (interrupt, out of memory) */
+static inline bool js_uncatchable_pending(JSContext *ctx)
+{
+    return JS_IsUncatchableError(ctx->rt->current_exception);
+}
+
 static JSValue js_new_callsite(JSContext *ctx, JSCallSiteData *csd);
 static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFrame *sf);
 static void js_new_callsite_data2(JSContext *ctx, JSCallSiteData *csd, const char *filename, int line_num, int col_num);
