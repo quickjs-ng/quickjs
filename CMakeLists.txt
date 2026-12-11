@@ -22,6 +22,14 @@ macro(xoption OPTION_NAME OPTION_TEXT OPTION_DEFAULT)
     message(STATUS "  ${OPTION_NAME}: ${${OPTION_NAME}}")
 endmacro()
 
+# Only works if the downstream project's CMakeLists.txt includes the kernel
+# before quickjs. Seems like a safe assumption and worth a shot.
+if(TARGET freertos_kernel)
+  set(qjs__freertos_default ON)
+else()
+  set(qjs__freertos_default OFF)
+endif()
+
 # note: QJS_ENABLE_TSAN is currently incompatible with the other sanitizers but we
 # don't explicitly check for that because who knows what the future will bring?
 # QJS_ENABLE_MSAN only works with clang at the time of writing; also not checked
@@ -43,7 +51,7 @@ xoption(QJS_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer (UBSan)" OFF)
 xoption(QJS_ENABLE_GC_STRESS "Force a full GC before every allocation (GC stress test)" OFF)
 xoption(QJS_ENABLE_REF_COUNT_SATURATION "Pin reference counts at INT_MAX instead of overflowing (leaks the object)" OFF)
 # build only the engine library, no threads, Atomics or quickjs-libc
-xoption(QJS_FREERTOS "Build the qjs library for FreeRTOS" OFF)
+xoption(QJS_FREERTOS "Build the qjs library for FreeRTOS" ${qjs__freertos_default})
 if(QJS_FREERTOS AND QJS_ENABLE_INSTALL)
     message(FATAL_ERROR "QJS_FREERTOS and QJS_ENABLE_INSTALL are mutually exclusive")
 endif()
