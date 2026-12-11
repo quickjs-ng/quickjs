@@ -72,7 +72,7 @@
 // atomic_store etc. are completely busted in recent versions of tcc;
 // somehow the compiler forgets to load |ptr| into %rdi when calling
 // the __atomic_*() helpers in its lib/stdatomic.c and lib/atomic.S
-#if !defined(__TINYC__) && !defined(EMSCRIPTEN) && !defined(__wasi__) && !__STDC_NO_ATOMICS__ && !defined(__DJGPP)
+#if !defined(__TINYC__) && !defined(EMSCRIPTEN) && !defined(__wasi__) && !__STDC_NO_ATOMICS__ && !defined(__DJGPP) && !defined(QJS_FREERTOS)
 #include "quickjs-c-atomics.h"
 #define CONFIG_ATOMICS
 #endif
@@ -2438,6 +2438,90 @@ int JS_AddRuntimeFinalizer(JSRuntime *rt, JSRuntimeFinalizer *finalizer,
     return 0;
 }
 
+#ifdef QJS_FREERTOS
+// pvPortMalloc has no realloc or usable size function so record the size
+// in front of the allocation. If the application has enabled
+// configUSE_MALLOC_FAILED_HOOK, its hook runs when JS runs out of memory.
+typedef union JSPortHeader {
+    size_t size;
+    max_align_t align;
+} JSPortHeader;
+
+static void *js_def_malloc(void *opaque, size_t size)
+{
+    JSPortHeader *h;
+
+    if (!size)
+        return NULL;
+    if (size > SIZE_MAX - sizeof(*h))
+        return NULL;
+    h = pvPortMalloc(sizeof(*h) + size);
+    if (!h)
+        return NULL;
+    h->size = size;
+    return &h[1];
+}
+
+static void *js_def_calloc(void *opaque, size_t count, size_t size)
+{
+    size_t len;
+    void *ptr;
+
+    if (!count || !size)
+        return NULL;
+    if (count > SIZE_MAX/size)
+        return NULL;
+    len = count * size;
+    ptr = js_def_malloc(opaque, len);
+    if (ptr)
+        memset(ptr, 0, len);
+    return ptr;
+}
+
+static void js_def_free(void *opaque, void *ptr)
+{
+    JSPortHeader *h = ptr;
+
+    if (h)
+        vPortFree(&h[-1]);
+}
+
+static size_t js_def_malloc_usable_size(const void *ptr)
+{
+    const JSPortHeader *h = ptr;
+    return h ? h[-1].size : 0;
+}
+
+static void *js_def_realloc(void *opaque, void *ptr, size_t size)
+{
+    size_t old_size;
+    void *new_ptr;
+
+    if (!ptr)
+        return js_def_malloc(opaque, size);
+    if (size == 0) {
+        js_def_free(opaque, ptr);
+        return NULL;
+    }
+    old_size = js_def_malloc_usable_size(ptr);
+    if (size == old_size)
+        return ptr;
+    new_ptr = js_def_malloc(opaque, size);
+    if (!new_ptr)
+        return size < old_size ? ptr : NULL; // keep the block when shrinking
+    memcpy(new_ptr, ptr, size < old_size ? size : old_size);
+    js_def_free(opaque, ptr);
+    return new_ptr;
+}
+
+static const JSMallocFunctions def_malloc_funcs = {
+    js_def_calloc,
+    js_def_malloc,
+    js_def_free,
+    js_def_realloc,
+    js_def_malloc_usable_size
+};
+#else
 static void *js_def_calloc(void *opaque, size_t count, size_t size)
 {
     return calloc(count, size);
@@ -2465,6 +2549,7 @@ static const JSMallocFunctions def_malloc_funcs = {
     js_def_realloc,
     js__malloc_usable_size
 };
+#endif // QJS_FREERTOS
 
 JSRuntime *JS_NewRuntime(void)
 {

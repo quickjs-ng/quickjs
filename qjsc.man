@@ -60,6 +60,13 @@ Set the output filename.
 Add a prefix to generated C names.
 
 .TP
+.BI \-\-module\-table " NAME"
+Output a table named
+.I NAME
+that maps module names to their compiled bytecode, for use by a custom
+module loader. Pass modules that are only imported dynamically with
+.BR \-D .
+.TP
 .B \-P
 Do not add default system modules.
 
