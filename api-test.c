@@ -2827,6 +2827,20 @@ static void regexp_class_strings_bytecode(void)
     }
 }
 
+// the arrow function lookahead in js_parse_skip_parens_token may scan a
+// division as a regexp; a failed scan must not leave an exception pending
+static void arrow_lookahead_exception(void)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue ret = eval(ctx, "(`8` / 2);\n");
+    assert(!JS_IsException(ret));
+    assert(!JS_HasException(ctx));
+    JS_FreeValue(ctx, ret);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
     cfunctions();
@@ -2882,5 +2896,6 @@ int main(void)
     string_hash_8_and_16_bits();
     random_bytes();
     regexp_class_strings_bytecode();
+    arrow_lookahead_exception();
     return 0;
 }
