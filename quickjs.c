@@ -11129,12 +11129,6 @@ int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
         case JS_CLASS_FLOAT64_ARRAY:
             if (JS_ToFloat64Free(ctx, &d, val)) {
             ta_cvt_fail:
-                // an invalid index returns false before the value is converted
-                if ((flags & JS_PROP_REFLECT_DEFINE_PROPERTY) &&
-                    idx >= (uint32_t)p->u.array.count) {
-                    JS_FreeValue(ctx, JS_GetException(ctx));
-                    return false;
-                }
                 return -1;
             }
             if (typed_array_is_immutable(p)) {
