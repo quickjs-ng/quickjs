@@ -377,6 +377,17 @@ function test_class()
     assert(new P().async(), "789");
     assert(new P().static(), 42);
 
+    /* test that division after a keyword used as a property name in parens
+       is not parsed as regex */
+    var o = { if: 8, return: 4, of: 6 };
+    var f = (a = o.if / 2) => a;
+    assert(f(), 4);
+    f = (a = o?.return / 2) => a;
+    assert(f(), 2);
+    f = (a = o.of / 2) => a;
+    assert(f(), 3);
+    assert((o.if / 2), 4);
+
     /* test that division after private field in parens is not parsed as regex */
     class Q {
         #x = 10;
