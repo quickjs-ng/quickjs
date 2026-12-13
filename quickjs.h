@@ -462,6 +462,11 @@ static inline bool JS_VALUE_IS_NAN(JSValue v)
 /* allow top-level await in normal script. JS_Eval() returns a
    promise. Only allowed with JS_EVAL_TYPE_GLOBAL */
 #define JS_EVAL_FLAG_ASYNC (1 << 7)
+// with JS_EVAL_TYPE_MODULE and JS_EVAL_FLAG_COMPILE_ONLY: don't load the
+// modules it imports yet. Like a module read with JS_ReadObject(), it must be
+// resolved with JS_ResolveModule() before JS_EvalFunction(), once the
+// modules it requests (see JS_GetModuleRequest()) are loaded.
+#define JS_EVAL_FLAG_NO_RESOLVE (1 << 8)
 
 typedef JSValue JSCFunction(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 typedef JSValue JSCFunctionMagic(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
@@ -1293,6 +1298,14 @@ JS_EXTERN int JS_FinishDynamicImport(JSContext *ctx, JSValue token,
 /* return the import.meta object of a module */
 JS_EXTERN JSValue JS_GetImportMeta(JSContext *ctx, JSModuleDef *m);
 JS_EXTERN JSAtom JS_GetModuleName(JSContext *ctx, JSModuleDef *m);
+// The modules `m` requests with import and export-from declarations, in
+// source order and without duplicates, as written in the source (before
+// normalization). Available as soon as the module is compiled, before it is
+// linked, so an embedder can load its dependencies before linking it.
+// JS_GetModuleRequest returns JS_ATOM_NULL if `index` is out of range;
+// free the returned atom with JS_FreeAtom().
+JS_EXTERN int JS_GetModuleRequestCount(JSModuleDef *m);
+JS_EXTERN JSAtom JS_GetModuleRequest(JSContext *ctx, JSModuleDef *m, int index);
 JS_EXTERN JSValue JS_GetModuleNamespace(JSContext *ctx, JSModuleDef *m);
 
 /* associate a JSValue to a C module */
