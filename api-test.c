@@ -2858,7 +2858,8 @@ static void module_requests(void)
     for (int i = 0; i < JS_GetModuleRequestCount(m); i++) {
         JSAtom atom = JS_GetModuleRequest(ctx, m, i);
         const char *name = JS_AtomToCString(ctx, atom);
-        assert(name && !strcmp(name, expected[i]));
+        assert(name);
+        assert(!strcmp(name, expected[i]));
         JS_FreeCString(ctx, name);
         JS_FreeAtom(ctx, atom);
     }
@@ -2880,7 +2881,8 @@ static void module_requests(void)
     JS_FreeValue(ctx, promise);
     JSValue result = eval(ctx, "result");
     int32_t value;
-    assert(JS_ToInt32(ctx, &value, result) == 0 && value == 42);
+    assert(JS_ToInt32(ctx, &value, result) == 0);
+    assert(value == 42);
     JS_FreeValue(ctx, result);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
