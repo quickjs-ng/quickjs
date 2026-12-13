@@ -826,6 +826,7 @@ typedef struct JSVarDef {
     uint8_t is_captured : 1;
     uint8_t is_static_private : 1; /* only used during private class field parsing */
     uint8_t var_kind : 4; /* see JSVarKindEnum */
+    uint8_t chain_indexed : 1; /* a JSScopeChainIndex starts here */
     /* if is_captured = true, provides the index of the corresponding
        JSVarRef on stack */
     uint16_t var_ref_idx;
@@ -22586,6 +22587,11 @@ typedef struct JSFunctionDef {
     JSClosureVar *closure_var;
     JSNameIndex closure_var_index;
 
+    // indexes of long scope chains, see scope_chain_find()
+    struct JSScopeChainIndex *chain_index;
+    int chain_index_count;
+    int chain_index_next; // slot to reuse once all are used
+
     JumpSlot *jump_slots;
     int jump_size;
     int jump_count;
@@ -24679,6 +24685,177 @@ static int find_lexical_decl(JSContext *ctx, JSFunctionDef *fd, JSAtom name,
     return -1;
 }
 
+// Scope chain lookups. The scoped variables of a function form linked
+// lists (vd->scope_next, always towards older variables) from each scope's
+// head. resolve_scope_var() walks them in every enclosing function for each
+// reference it resolves to a parent function, and has_with_scope() walks
+// them for each assignment and call in sloppy mode. A script wrapped in a
+// function puts its top-level declarations on those lists, so these walks
+// are quadratic in the number of declarations.
+//
+// Once a walk passes SCOPE_CHAIN_INDEX_MIN entries without an answer, the
+// chain from the walk's head gets a hash index: the first entry per name,
+// the idx the chain ends on, and whether a _with_ entry is on it (the
+// callers emit code for those on the way, so they keep walking). A later
+// walk that reaches an indexed head finishes in the index. A chain from a
+// given head does not change once built: new variables are prepended (a
+// new head), and only the scope linkage recompute in js_create_function()
+// rewrites scope_next, which drops the indexes. Every lookup returns what
+// the walk returns.
+#define SCOPE_CHAIN_INDEX_MIN 64
+#define SCOPE_CHAIN_INDEX_MAX 8
+
+typedef struct JSScopeChainIndex {
+    int head; // -1 = unused
+    int end; // idx the chain ends on: -1 or ARG_SCOPE_END
+    bool has_with;
+    int size; // power of two
+    struct {
+        JSAtom atom;
+        int idx; // first entry on the chain with that name, -1 = empty
+    } *htab;
+} JSScopeChainIndex;
+
+static void scope_chain_index_clear(JSContext *ctx, JSFunctionDef *fd,
+                                    JSScopeChainIndex *ci)
+{
+    if (ci->head >= 0 && ci->head < fd->var_count)
+        fd->vars[ci->head].chain_indexed = 0;
+    js_free_rt(ctx->rt, ci->htab);
+    memset(ci, 0, sizeof(*ci));
+    ci->head = -1;
+}
+
+static void scope_chain_index_free(JSContext *ctx, JSFunctionDef *fd)
+{
+    int i;
+
+    for (i = 0; i < fd->chain_index_count; i++)
+        scope_chain_index_clear(ctx, fd, &fd->chain_index[i]);
+    js_free_rt(ctx->rt, fd->chain_index);
+    fd->chain_index = NULL;
+    fd->chain_index_count = 0;
+    fd->chain_index_next = 0;
+}
+
+static JSScopeChainIndex *scope_chain_index_find(JSFunctionDef *fd, int head)
+{
+    int i;
+
+    for (i = 0; i < fd->chain_index_count; i++) {
+        if (fd->chain_index[i].head == head)
+            return &fd->chain_index[i];
+    }
+    return NULL;
+}
+
+static JSScopeChainIndex *scope_chain_index_build(JSContext *ctx,
+                                                  JSFunctionDef *fd, int head)
+{
+    JSScopeChainIndex *ci;
+    int i, n, idx, size;
+    uint32_t h, m;
+
+    if (!fd->chain_index) {
+        fd->chain_index = js_mallocz_rt(ctx->rt, sizeof(fd->chain_index[0]) *
+                                        SCOPE_CHAIN_INDEX_MAX);
+        if (!fd->chain_index)
+            return NULL;
+    }
+    if (fd->chain_index_count < SCOPE_CHAIN_INDEX_MAX) {
+        ci = &fd->chain_index[fd->chain_index_count++];
+    } else {
+        ci = &fd->chain_index[fd->chain_index_next];
+        fd->chain_index_next = (fd->chain_index_next + 1) %
+                               SCOPE_CHAIN_INDEX_MAX;
+        scope_chain_index_clear(ctx, fd, ci);
+    }
+    ci->head = -1;
+    n = 0;
+    for (idx = head; idx >= 0; idx = fd->vars[idx].scope_next)
+        n++;
+    size = 64;
+    while (size < n * 4)
+        size *= 2;
+    ci->htab = js_malloc_rt(ctx->rt, sizeof(ci->htab[0]) * size);
+    if (!ci->htab) {
+        scope_chain_index_clear(ctx, fd, ci);
+        return NULL;
+    }
+    ci->size = size;
+    for (i = 0; i < size; i++)
+        ci->htab[i].idx = -1;
+    ci->has_with = false;
+    m = size - 1;
+    for (idx = head; idx >= 0; idx = fd->vars[idx].scope_next) {
+        JSAtom atom = fd->vars[idx].var_name;
+        if (atom == JS_ATOM__with_)
+            ci->has_with = true;
+        for (h = hash32(atom); ci->htab[h & m].idx >= 0; h++) {
+            if (ci->htab[h & m].atom == atom)
+                goto next; // keep the first one
+        }
+        ci->htab[h & m].atom = atom;
+        ci->htab[h & m].idx = idx;
+    next: ;
+    }
+    ci->end = idx;
+    ci->head = head;
+    fd->vars[head].chain_indexed = 1;
+    return ci;
+}
+
+// Walk the scope chain from 'head' for 'name': *pidx = the first entry
+// named 'name' or -1, *pend = the idx the walk ends on (that entry, or -1
+// or ARG_SCOPE_END). Returns false when the caller must walk the chain
+// itself: there is a _with_ entry before the answer, or out of memory.
+static bool scope_chain_find(JSContext *ctx, JSFunctionDef *fd, int head,
+                             JSAtom name, int *pidx, int *pend)
+{
+    JSScopeChainIndex *ci;
+    JSVarDef *vd;
+    uint32_t h, m;
+    int idx, n;
+
+    n = 0;
+    for (idx = head; idx >= 0; idx = vd->scope_next) {
+        vd = &fd->vars[idx];
+        if (vd->chain_indexed && (ci = scope_chain_index_find(fd, idx)))
+            goto use_index;
+        if (vd->var_name == name) {
+            *pidx = *pend = idx;
+            return true;
+        }
+        if (vd->var_name == JS_ATOM__with_)
+            return false;
+        if (++n >= SCOPE_CHAIN_INDEX_MIN && name != JS_ATOM_NULL) {
+            // a long chain: index it from its head, which later walks
+            // from the same head or from a few newer variables reach first
+            ci = scope_chain_index_build(ctx, fd, head);
+            if (!ci)
+                return false;
+            goto use_index;
+        }
+    }
+    *pidx = -1;
+    *pend = idx;
+    return true;
+ use_index:
+    if (ci->has_with && name != JS_ATOM__with_)
+        return false;
+    m = ci->size - 1;
+    idx = -1;
+    for (h = hash32(name); ci->htab[h & m].idx >= 0; h++) {
+        if (ci->htab[h & m].atom == name) {
+            idx = ci->htab[h & m].idx;
+            break;
+        }
+    }
+    *pidx = idx;
+    *pend = idx >= 0 ? idx : ci->end;
+    return true;
+}
+
 static int push_scope(JSParseState *s) {
     if (s->cur_func) {
         JSFunctionDef *fd = s->cur_func;
@@ -26514,6 +26691,13 @@ static bool has_with_scope(JSFunctionDef *s, int scope_level)
         /* no with in strict mode */
         if (!s->is_strict_mode) {
             int scope_idx = s->scopes[scope_level].first;
+            int idx, end;
+            if (scope_chain_find(s->ctx, s, scope_idx, JS_ATOM__with_,
+                                 &idx, &end)) {
+                if (idx >= 0)
+                    return true;
+                scope_idx = -1; // no _with_ on the chain
+            }
             while (scope_idx >= 0) {
                 JSVarDef *vd = &s->vars[scope_idx];
                 if (vd->var_name == JS_ATOM__with_)
@@ -33482,6 +33666,7 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
         js_free_function_def(ctx, fd1);
     }
 
+    scope_chain_index_free(ctx, fd); // before fd->vars: it clears marks there
     free_bytecode_atoms(ctx->rt, fd->byte_code.buf, fd->byte_code.size,
                         fd->use_short_opcodes);
     dbuf_free(&fd->byte_code);
@@ -34486,6 +34671,17 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
     for (fd = s; fd->parent;) {
         scope_level = fd->parent_scope_level;
         fd = fd->parent;
+        if (scope_chain_find(ctx, fd, fd->scopes[scope_level].first, var_name,
+                             &var_idx, &idx)) {
+            if (var_idx >= 0 &&
+                (op == OP_scope_put_var || op == OP_scope_make_ref) &&
+                fd->vars[var_idx].is_const) {
+                dbuf_putc(bc, OP_throw_error);
+                dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+                dbuf_putc(bc, JS_THROW_VAR_RO);
+                goto done;
+            }
+        } else
         for (idx = fd->scopes[scope_level].first; idx >= 0;) {
             vd = &fd->vars[idx];
             if (vd->var_name == var_name) {
@@ -37439,6 +37635,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     int closure_var_offset, vardefs_offset;
 
     /* recompute scope linkage */
+    scope_chain_index_free(ctx, fd);
     for (scope = 0; scope < fd->scope_count; scope++) {
         fd->scopes[scope].first = -1;
     }
