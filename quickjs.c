@@ -309,6 +309,17 @@ typedef struct JSArenaState {
     _Alignas(JS_ARENA_ALIGN) uint8_t zero_size_block[sizeof(JSMallocBlockHeader)];
 } JSArenaState;
 
+#define JS_PROP_CACHE_BITS 9
+#define JS_PROP_CACHE_SIZE (1 << JS_PROP_CACHE_BITS)
+#define JS_PROP_CACHE_MASK (JS_PROP_CACHE_SIZE - 1)
+
+typedef struct JSPropCacheEntry {
+    uint64_t key; /* ((uint64_t)shape_uid << 32) | atom */
+    JSObject *holder; /* NULL for own property, prototype holder otherwise */
+    uint32_t prop_idx;
+    uint32_t epoch_or_writable; /* proto_epoch if holder != NULL; is_writable_normal if holder == NULL */
+} JSPropCacheEntry;
+
 typedef struct JSRuntimeFinalizerState {
     struct JSRuntimeFinalizerState *next;
     JSRuntimeFinalizer *finalizer;
@@ -347,6 +358,9 @@ struct JSRuntime {
     JSClassID js_class_id_alloc; /* counter for user defined classes */
     int class_count;    /* size of class_array */
     uint32_t prop_hash_seed; // of the property tables of shapes; 31 bits
+    uint32_t next_shape_uid;
+    uint32_t proto_epoch;
+    JSPropCacheEntry prop_cache[JS_PROP_CACHE_SIZE];
     // of strings, Map and Set; used from any context
     uint64_t hash_key[WYHASH_KEY_WORDS];
     uint64_t shape_hash_mul[2]; // odd numbers, as secret as hash_key
@@ -1118,6 +1132,7 @@ struct JSShape {
     // copy of JSRuntime.prop_hash_seed; a lookup has no runtime at hand
     uint32_t prop_hash_seed : 31;
     uint32_t hash; /* current hash value */
+    uint32_t uid; /* unique id for property cache (0 is never assigned) */
     uint32_t prop_hash_mask;
     int prop_size; /* allocated properties */
     int prop_count; /* include deleted properties */
@@ -2404,6 +2419,7 @@ JSRuntime *JS_NewRuntime3(const JSRuntimeOptions *options)
     rt->js_class_id_alloc = JS_CLASS_INIT_COUNT;
 
     rt->stack_size = JS_DEFAULT_STACK_SIZE;
+    rt->proto_epoch = 1;
 
     JS_UpdateStackTop(rt);
 
@@ -5881,6 +5897,29 @@ static void js_shape_hash_unlink(JSRuntime *rt, JSShape *sh)
     rt->shape_hash_count--;
 }
 
+static inline uint32_t js_next_shape_uid(JSRuntime *rt)
+{
+    uint32_t uid = ++rt->next_shape_uid;
+    if (unlikely(uid == 0)) {
+        memset(rt->prop_cache, 0, sizeof(rt->prop_cache));
+        uid = ++rt->next_shape_uid;
+    }
+    return uid;
+}
+
+static inline void js_bump_proto_epoch(JSRuntime *rt)
+{
+    if (unlikely(++rt->proto_epoch == 0)) {
+        memset(rt->prop_cache, 0, sizeof(rt->prop_cache));
+        rt->proto_epoch = 1;
+    }
+}
+
+static inline uint32_t js_prop_cache_slot(uint32_t sh_uid, JSAtom atom)
+{
+    return ((sh_uid ^ atom) * 2654435761u) >> (32 - JS_PROP_CACHE_BITS);
+}
+
 /* create a new empty shape with prototype 'proto'. It is not hashed */
 static inline JSShape *js_new_shape_nohash(JSContext *ctx, JSObject *proto,
                                            int hash_size, int prop_size)
@@ -5895,9 +5934,12 @@ static inline JSShape *js_new_shape_nohash(JSContext *ctx, JSObject *proto,
     sh = get_shape_from_alloc(sh_alloc, hash_size);
     JS_REF_COUNT(sh) = 1;
     add_gc_object(rt, &sh->header, JS_GC_OBJ_TYPE_SHAPE);
-    if (proto)
+    if (proto) {
         js_dup(JS_MKPTR(JS_TAG_OBJECT, proto));
+        proto->is_prototype = 1;
+    }
     sh->proto = proto;
+    sh->uid = js_next_shape_uid(rt);
     // prop_hash_end() depends on prop_hash_mask
     sh->prop_hash_mask = hash_size - 1;
     memset(prop_hash_end(sh) - hash_size, 0, sizeof(prop_hash_end(sh)[0]) *
@@ -5994,6 +6036,7 @@ static JSShape *js_clone_shape(JSContext *ctx, JSShape *sh1)
     JS_REF_COUNT(sh) = 1;
     add_gc_object(ctx->rt, &sh->header, JS_GC_OBJ_TYPE_SHAPE);
     sh->is_hashed = false;
+    sh->uid = js_next_shape_uid(ctx->rt);
     if (sh->proto) {
         js_dup(JS_MKPTR(JS_TAG_OBJECT, sh->proto));
     }
@@ -6201,6 +6244,7 @@ static int add_shape_property(JSContext *ctx, JSShape **psh,
                            JS_PROP_COUNT_MAX);
         return -1;
     }
+    sh->uid = js_next_shape_uid(rt);
     /* update the shape hash */
     if (sh->is_hashed) {
         js_shape_hash_unlink(rt, sh);
@@ -7249,6 +7293,8 @@ static void free_object(JSRuntime *rt, JSObject *p)
 
     p->free_mark = 1; /* used to tell the object is invalid when
                          freeing cycles */
+    if (unlikely(p->is_prototype))
+        js_bump_proto_epoch(rt);
     /* free all the fields */
     sh = p->shape;
     pr = get_shape_prop(sh);
@@ -10347,6 +10393,7 @@ static JSProperty *add_property(JSContext *ctx,
     JSShape *sh, *new_sh;
 
     if (unlikely(p->is_prototype)) {
+        js_bump_proto_epoch(ctx->rt);
         /* track addition of small integer properties to
            Array.prototype and Object.prototype */
         if (unlikely((p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) ||
@@ -11391,6 +11438,9 @@ static int js_shape_prepare_update(JSContext *ctx, JSObject *p,
             sh->is_hashed = false;
         }
     }
+    if (unlikely(p->is_prototype))
+        js_bump_proto_epoch(ctx->rt);
+    sh->uid = js_next_shape_uid(ctx->rt);
     return 0;
 }
 
@@ -18220,6 +18270,122 @@ static bool needs_backtrace(JSValue exc)
     return can_store_error_stack(exc) || can_add_backtrace(exc);
 }
 
+static no_inline JSValue js_get_field_miss(JSContext *ctx, JSStackFrame *sf,
+                                           uint8_t *pc, JSValueConst obj,
+                                           JSAtom atom)
+{
+    JSRuntime *rt = ctx->rt;
+    JSValueConst cur_obj = obj;
+    if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
+        JSObject *p0 = JS_VALUE_GET_OBJ(obj);
+        JSObject *p = p0;
+        JSProperty *pr;
+        JSShapeProperty *prs;
+        for(;;) {
+            prs = find_own_property(&pr, p, atom);
+            if (prs) {
+                if (unlikely(prs->flags & JS_PROP_TMASK))
+                    goto slow_path;
+                uint32_t sh_uid = p0->shape->uid;
+                JSPropCacheEntry *e = &rt->prop_cache[js_prop_cache_slot(sh_uid, atom)];
+                e->key = ((uint64_t)sh_uid << 32) | atom;
+                e->prop_idx = (uint32_t)(pr - p->prop);
+                if (p == p0) {
+                    e->holder = NULL;
+                    e->epoch_or_writable = ((prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE |
+                                                           JS_PROP_LENGTH)) == JS_PROP_WRITABLE);
+                } else {
+                    e->holder = p;
+                    e->epoch_or_writable = rt->proto_epoch;
+                }
+                return js_dup(pr->u.value);
+            }
+            if (unlikely(p->is_exotic)) {
+                cur_obj = JS_MKPTR(JS_TAG_OBJECT, p);
+                goto slow_path;
+            }
+            p = p->shape->proto;
+            if (!p)
+                return JS_UNDEFINED;
+        }
+    }
+ slow_path:
+    sf->cur_pc = pc;
+    return JS_GetPropertyInternal(ctx, cur_obj, atom, obj, false);
+}
+
+static no_inline int js_put_field_miss(JSContext *ctx, JSStackFrame *sf,
+                                       uint8_t *pc, JSValueConst obj,
+                                       JSAtom atom, JSValue val)
+{
+    if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
+        JSObject *p = JS_VALUE_GET_OBJ(obj);
+        JSProperty *pr;
+        JSShapeProperty *prs = find_own_property(&pr, p, atom);
+        if (prs && likely((prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE |
+                                         JS_PROP_LENGTH)) == JS_PROP_WRITABLE)) {
+            uint32_t sh_uid = p->shape->uid;
+            JSPropCacheEntry *e = &ctx->rt->prop_cache[js_prop_cache_slot(sh_uid, atom)];
+            e->key = ((uint64_t)sh_uid << 32) | atom;
+            e->holder = NULL;
+            e->prop_idx = (uint32_t)(pr - p->prop);
+            e->epoch_or_writable = 1;
+            set_value(ctx, &pr->u.value, val);
+            return 1;
+        }
+    }
+    sf->cur_pc = pc;
+    return JS_SetPropertyInternal2(ctx, obj, atom, val, obj, JS_PROP_THROW_STRICT);
+}
+
+static inline bool js_set_fast_typed_array_element(JSObject *p, uint32_t idx, JSValueConst val)
+{
+    uint32_t tag;
+    if (p->class_id < JS_CLASS_UINT8C_ARRAY || p->class_id > JS_CLASS_FLOAT64_ARRAY)
+        return false;
+    if (unlikely(idx >= p->u.array.count || typed_array_is_immutable(p)))
+        return false;
+    tag = JS_VALUE_GET_TAG(val);
+    if (likely(tag == JS_TAG_INT)) {
+        int32_t v = JS_VALUE_GET_INT(val);
+        switch (p->class_id) {
+        case JS_CLASS_UINT8C_ARRAY:
+            p->u.array.u.uint8_ptr[idx] = v < 0 ? 0 : (v > 255 ? 255 : v);
+            return true;
+        case JS_CLASS_INT8_ARRAY:
+        case JS_CLASS_UINT8_ARRAY:
+            p->u.array.u.uint8_ptr[idx] = (uint8_t)v;
+            return true;
+        case JS_CLASS_INT16_ARRAY:
+        case JS_CLASS_UINT16_ARRAY:
+            p->u.array.u.uint16_ptr[idx] = (uint16_t)v;
+            return true;
+        case JS_CLASS_INT32_ARRAY:
+        case JS_CLASS_UINT32_ARRAY:
+            p->u.array.u.uint32_ptr[idx] = (uint32_t)v;
+            return true;
+        case JS_CLASS_FLOAT32_ARRAY:
+            p->u.array.u.float_ptr[idx] = (float)v;
+            return true;
+        case JS_CLASS_FLOAT64_ARRAY:
+            p->u.array.u.double_ptr[idx] = (double)v;
+            return true;
+        default:
+            return false;
+        }
+    } else if (JS_TAG_IS_FLOAT64(tag)) {
+        double d = JS_VALUE_GET_FLOAT64(val);
+        if (p->class_id == JS_CLASS_FLOAT64_ARRAY) {
+            p->u.array.u.double_ptr[idx] = d;
+            return true;
+        } else if (p->class_id == JS_CLASS_FLOAT32_ARRAY) {
+            p->u.array.u.float_ptr[idx] = (float)d;
+            return true;
+        }
+    }
+    return false;
+}
+
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
 static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                JSValueConst this_obj, JSValueConst new_target,
@@ -18258,7 +18424,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 #define SWITCH(pc)      DUMP_BYTECODE_OR_DONT(pc) __extension__ ({ goto *dispatch_table[opcode = *pc++]; });
 #define CASE(op)        case_ ## op
 #define DEFAULT         case_default
-#define BREAK           SWITCH(pc)
+#define BREAK           do { DUMP_BYTECODE_OR_DONT(pc) __extension__ ({ goto *dispatch_table[opcode = *pc++]; }); } while (0)
 #endif
 
     if (js_poll_interrupts(caller_ctx))
@@ -18408,45 +18574,43 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             BREAK;
         CASE(OP_get_length):
             {
-                JSValue val, obj;
-                JSAtom atom;
-                JSObject *p;
-                JSProperty *pr;
-                JSShapeProperty *prs;
-
-                atom = JS_ATOM_length;
-
-                obj = sp[-1];
-                if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
-                    p = JS_VALUE_GET_OBJ(obj);
-                    for(;;) {
-                        prs = find_own_property(&pr, p, atom);
-                        if (prs) {
-                            /* found */
-                            if (unlikely(prs->flags & JS_PROP_TMASK))
-                                goto get_length_slow_path;
-                            val = js_dup(pr->u.value);
-                            break;
-                        }
-                        if (unlikely(p->is_exotic)) {
-                            obj = JS_MKPTR(JS_TAG_OBJECT, p);
-                            goto get_length_slow_path;
-                        }
-                        p = p->shape->proto;
-                        if (!p) {
-                            val = JS_UNDEFINED;
-                            break;
-                        }
+                JSValue val, obj = sp[-1];
+                uint32_t tag = JS_VALUE_GET_TAG(obj);
+                if (likely(tag == JS_TAG_OBJECT)) {
+                    JSObject *p = JS_VALUE_GET_OBJ(obj);
+                    if (likely(p->class_id == JS_CLASS_ARRAY)) {
+                        val = p->prop[0].u.value;
+                        sp[-1] = val;
+                        if (likely(JS_REF_COUNT_DEC(p) > 0))
+                            BREAK;
+                        js_free_value_rt(rt, obj);
+                        BREAK;
                     }
-                } else {
-                get_length_slow_path:
-                    sf->cur_pc = pc;
-                    val = JS_GetPropertyInternal(ctx, obj, atom, sp[-1], false);
+                    val = js_get_field_miss(ctx, sf, pc, obj, JS_ATOM_length);
                     if (unlikely(JS_IsException(val)))
                         goto exception;
+                    JS_FreeValue(ctx, obj);
+                    sp[-1] = val;
+                } else if (tag == JS_TAG_STRING) {
+                    JSString *s = JS_VALUE_GET_STRING(obj);
+                    val = js_int32(s->len);
+                    sp[-1] = val;
+                    if (likely(JS_REF_COUNT_DEC(s) > 0))
+                        BREAK;
+                    js_free_value_rt(rt, obj);
+                } else if (tag == JS_TAG_STRING_ROPE) {
+                    JSStringRope *r = JS_VALUE_GET_STRING_ROPE(obj);
+                    val = js_int32(r->len);
+                    JS_FreeValue(ctx, obj);
+                    sp[-1] = val;
+                } else {
+                    sf->cur_pc = pc;
+                    val = JS_GetPropertyInternal(ctx, obj, JS_ATOM_length, obj, false);
+                    if (unlikely(JS_IsException(val)))
+                        goto exception;
+                    JS_FreeValue(ctx, obj);
+                    sp[-1] = val;
                 }
-                JS_FreeValue(ctx, sp[-1]);
-                sp[-1] = val;
             }
             BREAK;
         CASE(OP_push_atom_value):
@@ -19339,98 +19503,129 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             BREAK;
 
         CASE(OP_goto):
-            pc += (int32_t)get_u32(pc);
-            if (unlikely(js_poll_interrupts(ctx)))
-                goto exception;
+            {
+                int32_t diff = (int32_t)get_u32(pc);
+                pc += diff;
+                if (likely(diff > 0))
+                    BREAK;
+                if (unlikely(js_poll_interrupts(ctx)))
+                    goto exception;
+            }
             BREAK;
         CASE(OP_goto16):
-            pc += (int16_t)get_u16(pc);
-            if (unlikely(js_poll_interrupts(ctx)))
-                goto exception;
+            {
+                int16_t diff = (int16_t)get_u16(pc);
+                pc += diff;
+                if (likely(diff > 0))
+                    BREAK;
+                if (unlikely(js_poll_interrupts(ctx)))
+                    goto exception;
+            }
             BREAK;
         CASE(OP_goto8):
-            pc += (int8_t)pc[0];
-            if (unlikely(js_poll_interrupts(ctx)))
-                goto exception;
+            {
+                int8_t diff = (int8_t)pc[0];
+                pc += diff;
+                if (likely(diff > 0))
+                    BREAK;
+                if (unlikely(js_poll_interrupts(ctx)))
+                    goto exception;
+            }
             BREAK;
         CASE(OP_if_true):
             {
-                int res;
-                JSValue op1;
-
-                op1 = sp[-1];
-                pc += 4;
-                if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
-                    res = JS_VALUE_GET_INT(op1);
-                } else {
-                    res = JS_ToBoolFree(ctx, op1);
-                }
+                JSValue op1 = sp[-1];
                 sp--;
-                if (res) {
-                    pc += (int32_t)get_u32(pc - 4) - 4;
+                if (likely((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED)) {
+                    if (!JS_VALUE_GET_INT(op1)) {
+                        pc += 4;
+                        BREAK;
+                    }
+                    int32_t diff = (int32_t)get_u32(pc);
+                    pc += diff;
+                    if (likely(diff > 0))
+                        BREAK;
+                    if (unlikely(js_poll_interrupts(ctx)))
+                        goto exception;
+                } else {
+                    int res = JS_ToBoolFree(ctx, op1);
+                    int32_t diff = (int32_t)get_u32(pc);
+                    pc += res ? diff : 4;
+                    if (res && diff <= 0 && unlikely(js_poll_interrupts(ctx)))
+                        goto exception;
                 }
-                if (unlikely(js_poll_interrupts(ctx)))
-                    goto exception;
             }
             BREAK;
         CASE(OP_if_false):
             {
-                int res;
-                JSValue op1;
-
-                op1 = sp[-1];
-                pc += 4;
-                if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
-                    res = JS_VALUE_GET_INT(op1);
-                } else {
-                    res = JS_ToBoolFree(ctx, op1);
-                }
+                JSValue op1 = sp[-1];
                 sp--;
-                if (!res) {
-                    pc += (int32_t)get_u32(pc - 4) - 4;
+                if (likely((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED)) {
+                    if (JS_VALUE_GET_INT(op1)) {
+                        pc += 4;
+                        BREAK;
+                    }
+                    int32_t diff = (int32_t)get_u32(pc);
+                    pc += diff;
+                    if (likely(diff > 0))
+                        BREAK;
+                    if (unlikely(js_poll_interrupts(ctx)))
+                        goto exception;
+                } else {
+                    int res = JS_ToBoolFree(ctx, op1);
+                    int32_t diff = (int32_t)get_u32(pc);
+                    pc += res ? 4 : diff;
+                    if (!res && diff <= 0 && unlikely(js_poll_interrupts(ctx)))
+                        goto exception;
                 }
-                if (unlikely(js_poll_interrupts(ctx)))
-                    goto exception;
             }
             BREAK;
         CASE(OP_if_true8):
             {
-                int res;
-                JSValue op1;
-
-                op1 = sp[-1];
-                pc += 1;
-                if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
-                    res = JS_VALUE_GET_INT(op1);
-                } else {
-                    res = JS_ToBoolFree(ctx, op1);
-                }
+                JSValue op1 = sp[-1];
                 sp--;
-                if (res) {
-                    pc += (int8_t)pc[-1] - 1;
+                if (likely((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED)) {
+                    if (!JS_VALUE_GET_INT(op1)) {
+                        pc += 1;
+                        BREAK;
+                    }
+                    int8_t diff = (int8_t)pc[0];
+                    pc += diff;
+                    if (likely(diff > 0))
+                        BREAK;
+                    if (unlikely(js_poll_interrupts(ctx)))
+                        goto exception;
+                } else {
+                    int res = JS_ToBoolFree(ctx, op1);
+                    int8_t diff = (int8_t)pc[0];
+                    pc += res ? diff : 1;
+                    if (res && diff <= 0 && unlikely(js_poll_interrupts(ctx)))
+                        goto exception;
                 }
-                if (unlikely(js_poll_interrupts(ctx)))
-                    goto exception;
             }
             BREAK;
         CASE(OP_if_false8):
             {
-                int res;
-                JSValue op1;
-
-                op1 = sp[-1];
-                pc += 1;
-                if ((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED) {
-                    res = JS_VALUE_GET_INT(op1);
-                } else {
-                    res = JS_ToBoolFree(ctx, op1);
-                }
+                JSValue op1 = sp[-1];
                 sp--;
-                if (!res) {
-                    pc += (int8_t)pc[-1] - 1;
+                if (likely((uint32_t)JS_VALUE_GET_TAG(op1) <= JS_TAG_UNDEFINED)) {
+                    if (JS_VALUE_GET_INT(op1)) {
+                        pc += 1;
+                        BREAK;
+                    }
+                    int8_t diff = (int8_t)pc[0];
+                    pc += diff;
+                    if (likely(diff > 0))
+                        BREAK;
+                    if (unlikely(js_poll_interrupts(ctx)))
+                        goto exception;
+                } else {
+                    int res = JS_ToBoolFree(ctx, op1);
+                    int8_t diff = (int8_t)pc[0];
+                    pc += res ? 1 : diff;
+                    if (!res && diff <= 0 && unlikely(js_poll_interrupts(ctx)))
+                        goto exception;
                 }
-                if (unlikely(js_poll_interrupts(ctx)))
-                    goto exception;
             }
             BREAK;
         CASE(OP_catch):
@@ -19731,131 +19926,98 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 
         CASE(OP_get_field):
             {
-                JSValue val, obj;
-                JSAtom atom;
-                JSObject *p;
-                JSProperty *pr;
-                JSShapeProperty *prs;
-
-                atom = get_u32(pc);
+                JSValue obj = sp[-1];
+                JSAtom atom = get_u32(pc);
                 pc += 4;
-
-                obj = sp[-1];
                 if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
-                    p = JS_VALUE_GET_OBJ(obj);
-                    for(;;) {
-                        prs = find_own_property(&pr, p, atom);
-                        if (prs) {
-                            /* found */
-                            if (unlikely(prs->flags & JS_PROP_TMASK))
-                                goto get_field_slow_path;
-                            val = js_dup(pr->u.value);
-                            break;
+                    JSObject *p = JS_VALUE_GET_OBJ(obj);
+                    uint32_t sh_uid = p->shape->uid;
+                    uint64_t key = ((uint64_t)sh_uid << 32) | atom;
+                    JSPropCacheEntry *e = &rt->prop_cache[js_prop_cache_slot(sh_uid, atom)];
+                    if (likely(e->key == key)) {
+                        JSValue val;
+                        if (likely(!e->holder)) {
+                            val = js_dup(p->prop[e->prop_idx].u.value);
+                        } else if (likely(e->epoch_or_writable == rt->proto_epoch)) {
+                            val = js_dup(e->holder->prop[e->prop_idx].u.value);
+                        } else {
+                            goto get_field_miss;
                         }
-                        if (unlikely(p->is_exotic)) {
-                            /* XXX: should avoid the slow path for arrays
-                               and typed arrays by ensuring that 'prop' is
-                               not numeric */
-                            obj = JS_MKPTR(JS_TAG_OBJECT, p);
-                            goto get_field_slow_path;
-                        }
-                        p = p->shape->proto;
-                        if (!p) {
-                            val = JS_UNDEFINED;
-                            break;
-                        }
+                        sp[-1] = val;
+                        if (likely(JS_REF_COUNT_DEC(p) > 0))
+                            BREAK;
+                        js_free_value_rt(rt, obj);
+                        BREAK;
                     }
-                } else {
-                get_field_slow_path:
-                    sf->cur_pc = pc;
-                    val = JS_GetPropertyInternal(ctx, obj, atom, sp[-1], false);
+                }
+            get_field_miss:
+                {
+                    JSValue val = js_get_field_miss(ctx, sf, pc, obj, atom);
                     if (unlikely(JS_IsException(val)))
                         goto exception;
+                    JS_FreeValue(ctx, obj);
+                    sp[-1] = val;
                 }
-                JS_FreeValue(ctx, sp[-1]);
-                sp[-1] = val;
             }
             BREAK;
 
         CASE(OP_get_field2):
             {
-                JSValue val, obj;
-                JSAtom atom;
-                JSObject *p;
-                JSProperty *pr;
-                JSShapeProperty *prs;
-
-                atom = get_u32(pc);
+                JSValue obj = sp[-1];
+                JSAtom atom = get_u32(pc);
                 pc += 4;
-
-                obj = sp[-1];
                 if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
-                    p = JS_VALUE_GET_OBJ(obj);
-                    for(;;) {
-                        prs = find_own_property(&pr, p, atom);
-                        if (prs) {
-                            /* found */
-                            if (unlikely(prs->flags & JS_PROP_TMASK))
-                                goto get_field2_slow_path;
-                            val = js_dup(pr->u.value);
-                            break;
-                        }
-                        if (unlikely(p->is_exotic)) {
-                            /* XXX: should avoid the slow path for arrays
-                               and typed arrays by ensuring that 'prop' is
-                               not numeric */
-                            obj = JS_MKPTR(JS_TAG_OBJECT, p);
-                            goto get_field2_slow_path;
-                        }
-                        p = p->shape->proto;
-                        if (!p) {
-                            val = JS_UNDEFINED;
-                            break;
+                    JSObject *p = JS_VALUE_GET_OBJ(obj);
+                    uint32_t sh_uid = p->shape->uid;
+                    uint64_t key = ((uint64_t)sh_uid << 32) | atom;
+                    JSPropCacheEntry *e = &rt->prop_cache[js_prop_cache_slot(sh_uid, atom)];
+                    if (likely(e->key == key)) {
+                        if (likely(!e->holder)) {
+                            *sp++ = js_dup(p->prop[e->prop_idx].u.value);
+                            BREAK;
+                        } else if (likely(e->epoch_or_writable == rt->proto_epoch)) {
+                            *sp++ = js_dup(e->holder->prop[e->prop_idx].u.value);
+                            BREAK;
                         }
                     }
-                } else {
-                get_field2_slow_path:
-                    sf->cur_pc = pc;
-                    val = JS_GetPropertyInternal(ctx, obj, atom, sp[-1], false);
+                }
+                {
+                    JSValue val = js_get_field_miss(ctx, sf, pc, obj, atom);
                     if (unlikely(JS_IsException(val)))
                         goto exception;
+                    *sp++ = val;
                 }
-                *sp++ = val;
             }
             BREAK;
 
         CASE(OP_put_field):
             {
-                int ret;
-                JSValue obj;
-                JSAtom atom;
-                JSObject *p;
-                JSProperty *pr;
-                JSShapeProperty *prs;
-
-                atom = get_u32(pc);
+                JSValue obj = sp[-2];
+                JSValue val = sp[-1];
+                JSAtom atom = get_u32(pc);
                 pc += 4;
-
-                obj = sp[-2];
                 if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
-                    p = JS_VALUE_GET_OBJ(obj);
-                    prs = find_own_property(&pr, p, atom);
-                    if (!prs)
-                        goto put_field_slow_path;
-                    if (likely((prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE |
-                                              JS_PROP_LENGTH)) == JS_PROP_WRITABLE)) {
-                        /* fast path */
-                        set_value(ctx, &pr->u.value, sp[-1]);
-                    } else {
-                        goto put_field_slow_path;
+                    JSObject *p = JS_VALUE_GET_OBJ(obj);
+                    uint32_t sh_uid = p->shape->uid;
+                    uint64_t key = ((uint64_t)sh_uid << 32) | atom;
+                    JSPropCacheEntry *e = &rt->prop_cache[js_prop_cache_slot(sh_uid, atom)];
+                    if (likely(e->key == key && !e->holder && e->epoch_or_writable)) {
+                        JSValue old_val = p->prop[e->prop_idx].u.value;
+                        p->prop[e->prop_idx].u.value = val;
+                        sp -= 2;
+                        if (likely(!JS_VALUE_HAS_REF_COUNT(old_val) && JS_REF_COUNT_DEC(p) > 0))
+                            BREAK;
+                        if (JS_VALUE_HAS_REF_COUNT(old_val)) {
+                            JS_FreeValue(ctx, old_val);
+                            JS_FreeValue(ctx, obj);
+                        } else {
+                            js_free_value_rt(rt, obj);
+                        }
+                        BREAK;
                     }
-                    JS_FreeValue(ctx, obj);
-                    sp -= 2;
-                } else {
-                put_field_slow_path:
-                    sf->cur_pc = pc;
-                    ret = JS_SetPropertyInternal2(ctx, obj, atom, sp[-1], obj,
-                                                  JS_PROP_THROW_STRICT);
+                }
+                {
+                    int ret = js_put_field_miss(ctx, sf, pc, obj, atom, val);
                     JS_FreeValue(ctx, obj);
                     sp -= 2;
                     if (unlikely(ret < 0))
@@ -20049,20 +20211,25 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 /* fast path: regular/typed array element by int index */
                 if (likely(JS_VALUE_GET_TAG(sp[-2]) == JS_TAG_OBJECT &&
                            JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_INT)) {
-                    JSObject *p = JS_VALUE_GET_OBJ(sp[-2]);
+                    JSValue obj = sp[-2];
+                    JSObject *p = JS_VALUE_GET_OBJ(obj);
                     uint32_t idx = JS_VALUE_GET_INT(sp[-1]);
                     if (likely(p->class_id == JS_CLASS_ARRAY &&
                                idx < p->u.array.count)) {
                         val = js_dup(p->u.array.u.values[idx]);
-                        JS_FreeValue(ctx, sp[-2]);
                         sp[-2] = val;
                         sp--;
+                        if (likely(JS_REF_COUNT_DEC(p) > 0))
+                            BREAK;
+                        js_free_value_rt(rt, obj);
                         BREAK;
                     }
                     if (js_get_fast_array_element(ctx, p, idx, &val)) {
-                        JS_FreeValue(ctx, sp[-2]);
                         sp[-2] = val;
                         sp--;
+                        if (likely(JS_REF_COUNT_DEC(p) > 0))
+                            BREAK;
+                        js_free_value_rt(rt, obj);
                         BREAK;
                     }
                 }
@@ -20152,39 +20319,53 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 JSObject *p;
 
                 val = sp[-1];
-                if (likely(JS_VALUE_GET_TAG(sp[-2]) == JS_TAG_INT)) {
+                if (likely(JS_VALUE_GET_TAG(sp[-2]) == JS_TAG_INT &&
+                           JS_VALUE_GET_TAG(sp[-3]) == JS_TAG_OBJECT)) {
+                    JSValue obj = sp[-3];
                     idx = JS_VALUE_GET_INT(sp[-2]);
-                    if (likely(JS_VALUE_GET_TAG(sp[-3]) == JS_TAG_OBJECT)) {
-                        p = JS_VALUE_GET_OBJ(sp[-3]);
-                        if (likely(p->class_id == JS_CLASS_ARRAY &&
-                                   idx < (uint32_t)p->u.array.count)) {
-                            set_value(ctx, &p->u.array.u.values[idx], val);
-                            JS_FreeValue(ctx, sp[-3]);
-                            sp -= 3;
+                    p = JS_VALUE_GET_OBJ(obj);
+                    if (likely(p->class_id == JS_CLASS_ARRAY &&
+                               idx < (uint32_t)p->u.array.count)) {
+                        JSValue old_val = p->u.array.u.values[idx];
+                        p->u.array.u.values[idx] = val;
+                        sp -= 3;
+                        if (likely(!JS_VALUE_HAS_REF_COUNT(old_val) && JS_REF_COUNT_DEC(p) > 0))
                             BREAK;
+                        if (JS_VALUE_HAS_REF_COUNT(old_val)) {
+                            JS_FreeValue(ctx, old_val);
+                            JS_FreeValue(ctx, obj);
+                        } else {
+                            js_free_value_rt(rt, obj);
                         }
-                        if (likely(p->class_id == JS_CLASS_ARRAY &&
-                                   idx == (uint32_t)p->u.array.count &&
+                        BREAK;
+                    }
+                    if (p->class_id == JS_CLASS_ARRAY) {
+                        if (likely(idx == (uint32_t)p->u.array.count &&
                                    p->fast_array &&
                                    p->extensible &&
                                    p->shape->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) &&
-                                   ctx->std_array_prototype)) {
-                            /* fast path to add an element */
-                            uint32_t array_len;
-                            if (likely(JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT)) {
-                                uint32_t new_len = idx + 1;
-                                array_len = JS_VALUE_GET_INT(p->prop[0].u.value);
-                                if (likely(new_len <= p->u.array.u1.size)) {
-                                    p->u.array.u.values[idx] = val;
-                                    p->u.array.count = new_len;
-                                    if (new_len > array_len)
-                                        p->prop[0].u.value = js_int32(new_len);
-                                    JS_FreeValue(ctx, sp[-3]);
-                                    sp -= 3;
+                                   ctx->std_array_prototype &&
+                                   JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT)) {
+                            uint32_t new_len = idx + 1;
+                            uint32_t array_len = JS_VALUE_GET_INT(p->prop[0].u.value);
+                            if (likely(new_len <= p->u.array.u1.size)) {
+                                p->u.array.u.values[idx] = val;
+                                p->u.array.count = new_len;
+                                if (new_len > array_len)
+                                    p->prop[0].u.value = js_int32(new_len);
+                                sp -= 3;
+                                if (likely(JS_REF_COUNT_DEC(p) > 0))
                                     BREAK;
-                                }
+                                js_free_value_rt(rt, obj);
+                                BREAK;
                             }
                         }
+                    } else if (js_set_fast_typed_array_element(p, idx, val)) {
+                        sp -= 3;
+                        if (likely(JS_REF_COUNT_DEC(p) > 0))
+                            BREAK;
+                        js_free_value_rt(rt, obj);
+                        BREAK;
                     }
                 }
                 sf->cur_pc = pc;
@@ -20815,6 +20996,9 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {           \
                     sp[-2] = js_bool(JS_VALUE_GET_INT(op1) binary_op JS_VALUE_GET_INT(op2)); \
                     sp--;                                               \
+                } else if (JS_VALUE_IS_BOTH_FLOAT(op1, op2)) {          \
+                    sp[-2] = js_bool(JS_VALUE_GET_FLOAT64(op1) binary_op JS_VALUE_GET_FLOAT64(op2)); \
+                    sp--;                                               \
                 } else {                                                \
                     sf->cur_pc = pc;                                    \
                     if (slow_call)                                      \
@@ -20830,8 +21014,52 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             OP_CMP(OP_gte, >=, js_relational_slow(ctx, sp, opcode));
             OP_CMP(OP_eq, ==, js_eq_slow(ctx, sp, 0));
             OP_CMP(OP_neq, !=, js_eq_slow(ctx, sp, 1));
-            OP_CMP(OP_strict_eq, ==, js_strict_eq_slow(ctx, sp, 0));
-            OP_CMP(OP_strict_neq, !=, js_strict_eq_slow(ctx, sp, 1));
+#undef OP_CMP
+
+#define OP_STRICT_EQ_DEF(opcode, is_neq) \
+            CASE(opcode): \
+                { \
+                    JSValue op1 = sp[-2]; \
+                    JSValue op2 = sp[-1]; \
+                    if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) { \
+                        sp[-2] = js_bool((JS_VALUE_GET_INT(op1) == JS_VALUE_GET_INT(op2)) ^ (is_neq)); \
+                        sp--; \
+                    } else { \
+                        int tag1 = JS_VALUE_GET_TAG(op1); \
+                        int tag2 = JS_VALUE_GET_TAG(op2); \
+                        if (tag1 == JS_TAG_NULL || tag2 == JS_TAG_NULL || \
+                            tag1 == JS_TAG_UNDEFINED || tag2 == JS_TAG_UNDEFINED) { \
+                            bool res = (tag1 == tag2) ^ (is_neq); \
+                            sp[-2] = js_bool(res); \
+                            sp--; \
+                            if (likely(!JS_VALUE_HAS_REF_COUNT(op1) && !JS_VALUE_HAS_REF_COUNT(op2))) \
+                                BREAK; \
+                            JS_FreeValue(ctx, op1); \
+                            JS_FreeValue(ctx, op2); \
+                        } else if (tag1 == JS_TAG_OBJECT && tag2 == JS_TAG_OBJECT) { \
+                            JSObject *p1 = JS_VALUE_GET_OBJ(op1); \
+                            JSObject *p2 = JS_VALUE_GET_OBJ(op2); \
+                            sp[-2] = js_bool((p1 == p2) ^ (is_neq)); \
+                            sp--; \
+                            if (unlikely(JS_REF_COUNT_DEC(p1) <= 0)) \
+                                js_free_value_rt(rt, op1); \
+                            if (unlikely(JS_REF_COUNT_DEC(p2) <= 0)) \
+                                js_free_value_rt(rt, op2); \
+                        } else if (JS_VALUE_IS_BOTH_FLOAT(op1, op2)) { \
+                            sp[-2] = js_bool((JS_VALUE_GET_FLOAT64(op1) == JS_VALUE_GET_FLOAT64(op2)) ^ (is_neq)); \
+                            sp--; \
+                        } else { \
+                            sf->cur_pc = pc; \
+                            if (js_strict_eq_slow(ctx, sp, is_neq)) \
+                                goto exception; \
+                            sp--; \
+                        } \
+                    } \
+                } \
+            BREAK
+            OP_STRICT_EQ_DEF(OP_strict_eq, 0);
+            OP_STRICT_EQ_DEF(OP_strict_neq, 1);
+#undef OP_STRICT_EQ_DEF
 
         CASE(OP_in):
             sf->cur_pc = pc;
