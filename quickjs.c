@@ -31972,12 +31972,14 @@ static int js_link_module(JSContext *ctx, JSModuleDef *m)
     return 0;
 }
 
-/* name of the script or module that a bytecode function belongs to */
-static JSAtom js_bytecode_script_or_module(JSFunctionBytecode *b)
+/* name of the script or module that a bytecode function belongs to;
+   the caller must free the returned atom */
+static JSAtom js_bytecode_script_or_module(JSContext *ctx,
+                                           JSFunctionBytecode *b)
 {
     if (b->script_or_module != JS_ATOM_NULL)
-        return b->script_or_module;
-    return b->filename;
+        return JS_DupAtom(ctx, b->script_or_module);
+    return JS_DupAtom(ctx, b->filename);
 }
 
 /* return JS_ATOM_NULL if the name cannot be found. Only works with
@@ -32001,7 +32003,7 @@ JSAtom JS_GetScriptOrModuleName(JSContext *ctx, int n_stack_levels)
     if (!js_class_has_bytecode(p->class_id))
         return JS_ATOM_NULL;
     b = p->u.func.function_bytecode;
-    return JS_DupAtom(ctx, js_bytecode_script_or_module(b));
+    return js_bytecode_script_or_module(ctx, b);
 }
 
 JSAtom JS_GetModuleName(JSContext *ctx, JSModuleDef *m)
@@ -38534,7 +38536,7 @@ static JSAtom js_get_active_script_or_module(JSContext *ctx)
 
     for (sf = ctx->rt->current_stack_frame; sf; sf = sf->prev_frame)
         if ((b = JS_GetFunctionBytecode(sf->cur_func)))
-            return JS_DupAtom(ctx, js_bytecode_script_or_module(b));
+            return js_bytecode_script_or_module(ctx, b);
     return JS_ATOM_NULL;
 }
 
