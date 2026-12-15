@@ -1871,9 +1871,12 @@ static void js_arena_free(JSRuntime *rt, void *ptr)
                      &rt->arena_state.free_arena_list[block_size_idx]);
         ar->n_used_blocks--;
         if (unlikely(ar->n_used_blocks == 0)) {
-            list_del(&ar->link);
-            list_del(&ar->free_link);
-            rt->mf.js_free(rt->malloc_state.opaque, ar);
+            struct list_head *head = &rt->arena_state.free_arena_list[block_size_idx];
+            if (ar->free_link.next != head || ar->free_link.prev != head) {
+                list_del(&ar->link);
+                list_del(&ar->free_link);
+                rt->mf.js_free(rt->malloc_state.opaque, ar);
+            }
         }
     }
 }
@@ -23824,10 +23827,35 @@ static int json_parse_string(JSParseState *s, const uint8_t **pp)
     uint32_t c;
     StringBuffer b_s, *b = &b_s;
 
+    p = *pp;
+    {
+        const uint8_t *p_start = p;
+        while (p < s->buf_end && *p != '"' && *p != '\\' && *p >= 0x20 && *p < 0x80)
+            p++;
+        if (likely(p < s->buf_end && *p == '"')) {
+            size_t len = p - p_start;
+            JSValue str;
+            if (len == 0) {
+                str = js_empty_string(s->ctx->rt);
+            } else if (unlikely(len > JS_STRING_LEN_MAX)) {
+                JS_ThrowInternalError(s->ctx, "string too long");
+                return -1;
+            } else {
+                str = js_new_string8_len(s->ctx, (const char *)p_start, (int)len);
+                if (unlikely(JS_IsException(str)))
+                    return -1;
+            }
+            s->token.val = TOK_STRING;
+            s->token.u.str.sep = '"';
+            s->token.u.str.str = str;
+            *pp = p + 1;
+            return 0;
+        }
+        p = p_start;
+    }
+
     if (string_buffer_init(s->ctx, b, 48))
         goto fail;
-
-    p = *pp;
     for(;;) {
         if (p >= s->buf_end) {
             goto end_of_input;
@@ -23912,9 +23940,16 @@ static int json_parse_number(JSParseState *s, const uint8_t **pp)
 {
     const uint8_t *p = *pp;
     const uint8_t *p_start = p;
+    bool neg = false;
+    uint32_t val = 0;
+    const uint8_t *d_start;
 
-    if (*p == '+' || *p == '-')
+    if (*p == '-') {
+        neg = true;
         p++;
+    } else if (*p == '+') {
+        p++;
+    }
 
     if (!is_digit(*p))
         return js_parse_error(s, "Unexpected token '%c'", *p_start);
@@ -23922,8 +23957,19 @@ static int json_parse_number(JSParseState *s, const uint8_t **pp)
     if (p[0] == '0' && is_digit(p[1]))
         return json_parse_error(s, p, "Unexpected number");
 
-    while (is_digit(*p))
+    d_start = p;
+    while (is_digit(*p)) {
+        val = val * 10 + (*p - '0');
         p++;
+    }
+
+    if (likely(*p != '.' && *p != 'e' && *p != 'E' &&
+               (size_t)(p - d_start) <= 9 && !(neg && val == 0))) {
+        s->token.val = TOK_NUMBER;
+        s->token.u.num.val = js_int32(neg ? -(int32_t)val : (int32_t)val);
+        *pp = p;
+        return 0;
+    }
 
     if (*p == '.') {
         p++;
@@ -23942,7 +23988,7 @@ static int json_parse_number(JSParseState *s, const uint8_t **pp)
             p++;
     }
     s->token.val = TOK_NUMBER;
-    s->token.u.num.val = js_float64(strtod((const char *)p_start, NULL));
+    s->token.u.num.val = js_number(strtod((const char *)p_start, NULL));
     *pp = p;
     return 0;
 }
