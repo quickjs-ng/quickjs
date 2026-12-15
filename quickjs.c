@@ -38531,17 +38531,10 @@ static JSAtom js_get_active_script_or_module(JSContext *ctx)
 {
     JSStackFrame *sf;
     JSFunctionBytecode *b;
-    JSObject *p;
 
-    for (sf = ctx->rt->current_stack_frame; sf; sf = sf->prev_frame) {
-        if (JS_VALUE_GET_TAG(sf->cur_func) != JS_TAG_OBJECT)
-            continue;
-        p = JS_VALUE_GET_OBJ(sf->cur_func);
-        if (!js_class_has_bytecode(p->class_id))
-            continue;
-        b = p->u.func.function_bytecode;
-        return JS_DupAtom(ctx, js_bytecode_script_or_module(b));
-    }
+    for (sf = ctx->rt->current_stack_frame; sf; sf = sf->prev_frame)
+        if ((b = JS_GetFunctionBytecode(sf->cur_func)))
+            return JS_DupAtom(ctx, js_bytecode_script_or_module(b));
     return JS_ATOM_NULL;
 }
 
