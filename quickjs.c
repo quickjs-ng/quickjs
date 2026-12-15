@@ -1123,6 +1123,8 @@ struct JSShape {
     int prop_count; /* include deleted properties */
     int deleted_prop_count;
     JSShape *shape_hash_next; /* in JSRuntime.shape_hash[h] list */
+    JSShape *prev; /* parent shape kept alive for repeated transitions */
+    JSShape *last_child; /* non-owning 1-slot transition cache */
     JSObject *proto;
     uint32_t hash_table[]; /* prop_hash_mask + 1 elements, then prop[prop_size] */
 };
@@ -5906,6 +5908,8 @@ static inline JSShape *js_new_shape_nohash(JSContext *ctx, JSObject *proto,
     sh->prop_count = 0;
     sh->deleted_prop_count = 0;
     sh->is_hashed = false;
+    sh->prev = NULL;
+    sh->last_child = NULL;
     sh->prop_hash_seed = rt->prop_hash_seed;
     return sh;
 }
@@ -5994,6 +5998,8 @@ static JSShape *js_clone_shape(JSContext *ctx, JSShape *sh1)
     JS_REF_COUNT(sh) = 1;
     add_gc_object(ctx->rt, &sh->header, JS_GC_OBJ_TYPE_SHAPE);
     sh->is_hashed = false;
+    sh->prev = NULL;
+    sh->last_child = NULL;
     if (sh->proto) {
         js_dup(JS_MKPTR(JS_TAG_OBJECT, sh->proto));
     }
@@ -6009,12 +6015,26 @@ static JSShape *js_dup_shape(JSShape *sh)
     return sh;
 }
 
+static void js_free_shape(JSRuntime *rt, JSShape *sh);
+
+static void js_shape_detach_prev(JSRuntime *rt, JSShape *sh)
+{
+    if (sh->prev) {
+        if (sh->prev->last_child == sh)
+            sh->prev->last_child = NULL;
+        js_free_shape(rt, sh->prev);
+        sh->prev = NULL;
+    }
+}
+
 static void js_free_shape0(JSRuntime *rt, JSShape *sh)
 {
     uint32_t i;
     JSShapeProperty *pr;
 
     assert(JS_REF_COUNT(sh) == 0);
+    assert(sh->last_child == NULL);
+    js_shape_detach_prev(rt, sh);
     if (sh->is_hashed)
         js_shape_hash_unlink(rt, sh);
     if (sh->proto != NULL) {
@@ -6201,6 +6221,7 @@ static int add_shape_property(JSContext *ctx, JSShape **psh,
                            JS_PROP_COUNT_MAX);
         return -1;
     }
+    js_shape_detach_prev(rt, sh);
     /* update the shape hash */
     if (sh->is_hashed) {
         js_shape_hash_unlink(rt, sh);
@@ -7544,6 +7565,9 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
             JSShape *sh = (JSShape *)gp;
             if (sh->proto != NULL) {
                 mark_func(rt, &sh->proto->header);
+            }
+            if (sh->prev != NULL) {
+                mark_func(rt, &sh->prev->header);
             }
         }
         break;
@@ -10357,8 +10381,15 @@ static JSProperty *add_property(JSContext *ctx,
     }
     sh = p->shape;
     if (sh->is_hashed) {
-        /* try to find an existing shape */
-        new_sh = find_hashed_shape_prop(ctx->rt, sh, prop, prop_flags);
+        JSShape *child = sh->last_child;
+        if (likely(child &&
+                   get_shape_prop(child)[sh->prop_count].atom == prop &&
+                   get_shape_prop(child)[sh->prop_count].flags == prop_flags)) {
+            new_sh = child;
+        } else {
+            /* try to find an existing shape */
+            new_sh = find_hashed_shape_prop(ctx->rt, sh, prop, prop_flags);
+        }
         if (new_sh) {
             /* matching shape found: use it */
             /*  the property array may need to be resized */
@@ -10369,6 +10400,12 @@ static JSProperty *add_property(JSContext *ctx,
                 if (!new_prop)
                     return NULL;
                 p->prop = new_prop;
+            }
+            if (unlikely(!new_sh->prev && sh->prop_count < 32)) {
+                new_sh->prev = js_dup_shape(sh);
+                sh->last_child = new_sh;
+            } else if (new_sh->prev == sh) {
+                sh->last_child = new_sh;
             }
             p->shape = js_dup_shape(new_sh);
             js_free_shape(ctx->rt, sh);
@@ -11387,6 +11424,7 @@ static int js_shape_prepare_update(JSContext *ctx, JSObject *p,
             if (pprs)
                 *pprs = &get_shape_prop(sh)[idx];
         } else {
+            js_shape_detach_prev(ctx->rt, sh);
             js_shape_hash_unlink(ctx->rt, sh);
             sh->is_hashed = false;
         }
