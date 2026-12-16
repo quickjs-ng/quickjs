@@ -64,6 +64,14 @@ version. Moreover, no security check is done before its
 execution. Hence the bytecode should not be loaded from untrusted
 sources.
 
+To keep bytecode in ROM or flash, pass `JS_READ_OBJ_BYTECODE |
+JS_READ_OBJ_ROM_DATA` to `JS_ReadObject()`. The functions then run
+their bytecode from the buffer instead of from a copy, so the buffer
+must stay valid until the runtime is freed. This works only when the
+atoms in the buffer get the same ids as when it was written, which in
+practice means reading it into a new runtime before anything else
+creates atoms. Otherwise the bytecode is copied, as without the flag.
+
 ## JS Classes
 
 C opaque data can be attached to a JavaScript object. The type of the
