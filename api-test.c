@@ -467,6 +467,20 @@ static void module_serde(void)
     JS_FreeRuntime(rt);
 }
 
+// The names of built-in functions and properties are pre-declared atoms,
+// so their atom ids do not depend on which intrinsics are added.
+static void new_context_creates_no_atoms(void)
+{
+    JSMemoryUsage before, after;
+    JSRuntime *rt = new_runtime();
+    JS_ComputeMemoryUsage(rt, &before);
+    JSContext *ctx = JS_NewContext(rt);
+    JS_ComputeMemoryUsage(rt, &after);
+    assert(before.atom_count == after.atom_count);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 struct rejection_counts {
     int reject_count;
     int handle_count;
@@ -2882,5 +2896,6 @@ int main(void)
     string_hash_8_and_16_bits();
     random_bytes();
     regexp_class_strings_bytecode();
+    new_context_creates_no_atoms();
     return 0;
 }
