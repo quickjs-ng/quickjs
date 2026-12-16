@@ -866,7 +866,8 @@ typedef struct JSFunctionBytecode {
     uint8_t super_allowed : 1;
     uint8_t arguments_allowed : 1;
     uint8_t backtrace_barrier : 1; /* stop backtrace on this function */
-    /* XXX: 5 bits available */
+    uint8_t read_only_bytecode : 1; // byte_code_buf points into caller's buffer
+    /* XXX: 4 bits available */
     uint8_t *byte_code_buf; /* (self pointer) */
     int byte_code_len;
     JSAtom func_name;
@@ -7861,7 +7862,7 @@ static void compute_bytecode_size(JSFunctionBytecode *b, JSMemoryUsage_helper *h
     if (b->closure_var) {
         js_func_size += b->closure_var_count * sizeof(*b->closure_var);
     }
-    if (b->byte_code_buf) {
+    if (!b->read_only_bytecode && b->byte_code_buf) {
         hp->js_func_code_size += b->byte_code_len;
     }
     memory_used_count++;
@@ -39830,6 +39831,7 @@ typedef struct BCReaderState {
     bool allow_sab;
     bool allow_bytecode;
     bool allow_reference;
+    bool is_rom_data;
     /* object references */
     JSObject **objects;
     int objects_count;
@@ -40078,9 +40080,17 @@ static int JS_ReadFunctionBytecode(BCReaderState *s, JSFunctionBytecode *b,
     JSAtom atom;
     uint32_t idx;
 
-    bc_buf = (uint8_t*)b + byte_code_offset;
-    if (bc_get_buf(s, bc_buf, bc_len))
-        return -1;
+    if (b->read_only_bytecode) {
+        // use the input buffer directly, atoms are not relocated
+        if (unlikely(s->buf_end - s->ptr < bc_len))
+            return bc_read_error_end(s);
+        bc_buf = (uint8_t *)s->ptr;
+        s->ptr += bc_len;
+    } else {
+        bc_buf = (uint8_t*)b + byte_code_offset;
+        if (bc_get_buf(s, bc_buf, bc_len))
+            return -1;
+    }
     b->byte_code_buf = bc_buf;
 
     pos = 0;
@@ -40099,7 +40109,11 @@ static int JS_ReadFunctionBytecode(BCReaderState *s, JSFunctionBytecode *b,
                 b->byte_code_len = pos;
                 return -1;
             }
-            put_u32(bc_buf + pos + 1, atom);
+            // JS_ReadObjectAtoms checked that atoms map onto themselves
+            if (b->read_only_bytecode)
+                assert(atom == idx);
+            else
+                put_u32(bc_buf + pos + 1, atom);
             break;
         default:
             break;
@@ -40214,6 +40228,7 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
     bc.arguments_allowed = bc_get_flags(v16, &idx, 1);
     bc.backtrace_barrier = bc_get_flags(v16, &idx, 1);
     has_debug_info = bc_get_flags(v16, &idx, 1);
+    bc.read_only_bytecode = s->is_rom_data;
     if (bc_get_u8(s, &v8))
         goto fail;
     bc.is_strict_mode = (v8 > 0);
@@ -40246,7 +40261,8 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
     closure_var_offset = function_size;
     function_size += bc.closure_var_count * sizeof(*bc.closure_var);
     byte_code_offset = function_size;
-    function_size += bc.byte_code_len;
+    if (!bc.read_only_bytecode)
+        function_size += bc.byte_code_len;
 
     b = js_mallocz(ctx, function_size);
     if (!b)
@@ -41051,6 +41067,8 @@ static int JS_ReadObjectAtoms(BCReaderState *s)
         if (atom == JS_ATOM_NULL)
             return s->error_state = -1;
         s->idx_to_atom[i] = atom;
+        if (atom != i + s->first_atom)
+            s->is_rom_data = false; // atoms must be relocated
     }
     bc_read_trace(s, "}\n");
     return 0;
@@ -41085,6 +41103,7 @@ JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
     s->allow_bytecode = ((flags & JS_READ_OBJ_BYTECODE) != 0);
     s->allow_sab = ((flags & JS_READ_OBJ_SAB) != 0);
     s->allow_reference = ((flags & JS_READ_OBJ_REFERENCE) != 0);
+    s->is_rom_data = s->allow_bytecode && (flags & JS_READ_OBJ_ROM_DATA);
     if (s->allow_bytecode)
         s->first_atom = JS_ATOM_END;
     else

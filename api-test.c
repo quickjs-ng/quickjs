@@ -5,6 +5,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#endif
 #include "quickjs.h"
 #include "quickjs-libc.h"
 #include "cutils.h"
@@ -479,6 +482,117 @@ static void new_context_creates_no_atoms(void)
     assert(before.atom_count == after.atom_count);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
+}
+
+static int64_t func_code_size(JSRuntime *rt)
+{
+    JSMemoryUsage mu;
+
+    JS_ComputeMemoryUsage(rt, &mu);
+    return mu.js_func_code_size;
+}
+
+static JSValue read_rom(JSRuntime *rt, const uint8_t *buf, size_t len,
+                        const char *atom, int64_t *code_size)
+{
+    JSContext *ctx = JS_NewContext(rt);
+    // keep |atom| alive, a freed atom's slot is reused by the next one
+    JSAtom extra = atom ? JS_NewAtom(ctx, atom) : JS_ATOM_NULL;
+    int64_t before = func_code_size(rt);
+    JSValue obj = JS_ReadObject(ctx, buf, len,
+                                JS_READ_OBJ_BYTECODE|JS_READ_OBJ_ROM_DATA);
+    if (JS_IsException(obj)) {
+        JS_FreeAtom(ctx, extra);
+        JS_FreeContext(ctx);
+        return obj;
+    }
+    *code_size = func_code_size(rt) - before;
+    JSValue ret = JS_EvalFunction(ctx, obj);
+    JS_FreeAtom(ctx, extra);
+    JS_FreeContext(ctx);
+    return ret;
+}
+
+// JS_READ_OBJ_ROM_DATA executes the bytecode from the input buffer when
+// the atoms in the buffer do not need relocating, and copies it otherwise.
+static void read_obj_rom_data(void)
+{
+    static const char code[] =
+        "function f(o) { return o.foo + o.bar }"
+        "f({foo: 1, bar: 41})";
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue obj = JS_Eval(ctx, code, strlen(code), "rom.js",
+                          JS_EVAL_TYPE_GLOBAL|JS_EVAL_FLAG_COMPILE_ONLY);
+    assert(!JS_IsException(obj));
+    size_t len = 0;
+    uint8_t *tmp = JS_WriteObject(ctx, &len, obj, JS_WRITE_OBJ_BYTECODE);
+    assert(tmp);
+    JS_FreeValue(ctx, obj);
+    uint8_t *buf;
+    size_t size = len;
+#if defined(__unix__) || defined(__APPLE__)
+    // page-align |size| so the buffer can be made read-only
+    size = (size + 65535) & ~(size_t)65535;
+    buf = mmap(NULL, size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS,
+               -1, 0);
+    assert(buf != MAP_FAILED);
+#else
+    buf = malloc(size);
+    assert(buf);
+#endif
+    memcpy(buf, tmp, len);
+    js_free(ctx, tmp);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+#if defined(__unix__) || defined(__APPLE__)
+    assert(0 == mprotect(buf, size, PROT_READ));
+#endif
+    // atoms map onto themselves in a fresh runtime, bytecode is not copied
+    int64_t code_size = -1;
+    rt = new_runtime();
+    JSValue ret = read_rom(rt, buf, len, NULL, &code_size);
+    assert(0 == code_size);
+    assert(JS_IsNumber(ret));
+    assert(42 == JS_VALUE_GET_INT(ret));
+    JS_FreeRuntime(rt);
+    // an unrelated atom shifts the atom indexes, bytecode is copied
+    rt = new_runtime();
+    ret = read_rom(rt, buf, len, "unrelated", &code_size);
+    assert(0 < code_size);
+    assert(JS_IsNumber(ret));
+    assert(42 == JS_VALUE_GET_INT(ret));
+    JS_FreeRuntime(rt);
+    // an out of range atom index in the bytecode is rejected
+    rt = new_runtime();
+    ctx = JS_NewContext(rt);
+    obj = JS_ReadObject(ctx, buf, len,
+                        JS_READ_OBJ_BYTECODE|JS_READ_OBJ_ROM_DATA);
+    assert(!JS_IsException(obj));
+    JSAtom atom = JS_NewAtom(ctx, "foo"); // same index as in |buf|
+    JS_FreeAtom(ctx, atom);
+    JS_FreeValue(ctx, obj);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+#if defined(__unix__) || defined(__APPLE__)
+    assert(0 == mprotect(buf, size, PROT_READ|PROT_WRITE));
+#endif
+    size_t i;
+    for (i = 0; i + 4 <= len; i++)
+        if (get_u32(&buf[i]) == atom)
+            break;
+    assert(i + 4 <= len);
+    put_u32(&buf[i], 0xFFFFFF);
+    put_u32(&buf[1], UINT32_MAX); // skip checksum
+    rt = new_runtime();
+    ret = read_rom(rt, buf, len, NULL, &code_size);
+    assert(JS_IsException(ret));
+    JS_FreeRuntime(rt);
+#if defined(__unix__) || defined(__APPLE__)
+    munmap(buf, size);
+#else
+    free(buf);
+#endif
 }
 
 struct rejection_counts {
@@ -2897,5 +3011,6 @@ int main(void)
     random_bytes();
     regexp_class_strings_bytecode();
     new_context_creates_no_atoms();
+    read_obj_rom_data();
     return 0;
 }
