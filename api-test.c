@@ -2392,6 +2392,215 @@ void private_symbols(void)
     JS_FreeRuntime(rt);
 }
 
+// https://github.com/quickjs-ng/quickjs/issues/1724
+// Trusted Types style eval() lockdown: an object is trusted when it has
+// a private symbol only C code can see, whose value is the code.
+struct dynamic_code_state {
+    JSValue brand;
+    int get_calls;
+    int compile_calls;
+    bool throw_in_get;
+    bool fail_silently;
+    JSCompileType type;
+    int param_count;
+    char code_string[128];
+    char body_string[64];
+};
+
+static JSValue dynamic_code_trusted(JSContext *ctx, JSValueConst this_val,
+                                    int argc, JSValueConst *argv, int magic,
+                                    JSValueConst *func_data)
+{
+    JSValue obj = JS_NewObject(ctx);
+    assert(!JS_IsException(obj));
+    assert(true == JS_SetPropertyValue(ctx, obj, JS_DupValue(ctx, func_data[0]),
+                                       JS_DupValue(ctx, argv[0]), 0));
+    return obj;
+}
+
+static JSValue dynamic_code_get(JSContext *ctx, JSValueConst obj, void *opaque)
+{
+    struct dynamic_code_state *s = opaque;
+
+    s->get_calls++;
+    if (s->throw_in_get)
+        return JS_ThrowRangeError(ctx, "from get_code_for_eval");
+    // JS_UNDEFINED when the brand is absent, meaning "no code"
+    return JS_GetPropertyValue(ctx, obj, JS_DupValue(ctx, s->brand));
+}
+
+static bool dynamic_code_is_trusted(JSContext *ctx,
+                                    struct dynamic_code_state *s,
+                                    JSValueConst val)
+{
+    if (!JS_IsObject(val))
+        return false;
+    JSAtom atom = JS_ValueToAtom(ctx, s->brand);
+    int ret = JS_HasProperty(ctx, val, atom);
+    JS_FreeAtom(ctx, atom);
+    assert(ret >= 0);
+    return ret;
+}
+
+static void dynamic_code_copy(JSContext *ctx, char *buf, size_t size,
+                              JSValueConst val)
+{
+    const char *str = JS_ToCString(ctx, val);
+    assert(str);
+    snprintf(buf, size, "%s", str);
+    JS_FreeCString(ctx, str);
+}
+
+static int dynamic_code_check(JSContext *ctx, const JSCompileInfo *info,
+                              void *opaque)
+{
+    struct dynamic_code_state *s = opaque;
+    int i;
+
+    s->compile_calls++;
+    s->type = info->type;
+    s->param_count = info->param_count;
+    dynamic_code_copy(ctx, s->code_string, sizeof(s->code_string),
+                      info->code_string);
+    dynamic_code_copy(ctx, s->body_string, sizeof(s->body_string),
+                      info->body_string);
+    if (info->type != JS_COMPILE_FUNCTION) {
+        assert(0 == info->param_count);
+        assert(JS_IsSameValue(ctx, info->code_string, info->body_string));
+    }
+    for (i = 0; i < info->param_count; i++)
+        assert(JS_IsString(info->param_strings[i]));
+    if (s->fail_silently)
+        return -1;
+    for (i = 0; i < info->param_count; i++)
+        if (!dynamic_code_is_trusted(ctx, s, info->param_args[i]))
+            goto untrusted;
+    if (dynamic_code_is_trusted(ctx, s, info->body_arg))
+        return 0;
+untrusted:
+    JS_ThrowTypeError(ctx, "untrusted code");
+    return -1;
+}
+
+static void dynamic_code_expect(JSContext *ctx, const char *code,
+                                int64_t expected)
+{
+    JSValue ret = eval(ctx, code);
+    assert(!JS_IsException(ret));
+    int64_t val = -1;
+    assert(0 == JS_ToInt64(ctx, &val, ret));
+    assert(expected == val);
+    JS_FreeValue(ctx, ret);
+}
+
+static void dynamic_code_expect_throw(JSContext *ctx, const char *code,
+                                      const char *name)
+{
+    JSValue ret = eval(ctx, code);
+    assert(JS_IsException(ret));
+    JSValue exc = JS_GetException(ctx);
+    JSValue val = JS_GetPropertyStr(ctx, exc, "name");
+    const char *str = JS_ToCString(ctx, val);
+    assert(str);
+    assert(!strcmp(str, name));
+    JS_FreeCString(ctx, str);
+    JS_FreeValue(ctx, val);
+    JS_FreeValue(ctx, exc);
+}
+
+static void dynamic_code_hooks(void)
+{
+    static const JSDynamicCodeHooks hooks = {
+        .get_code_for_eval = dynamic_code_get,
+        .ensure_can_compile = dynamic_code_check,
+    };
+    struct dynamic_code_state s = {0};
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    s.brand = JS_NewPrivateSymbol(ctx, "trusted");
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue fun = JS_NewCFunctionData(ctx, dynamic_code_trusted, 1, 0, 1,
+                                      (JSValueConst *)&s.brand);
+    assert(true == JS_SetPropertyStr(ctx, global, "trusted", fun));
+    JS_FreeValue(ctx, global);
+    // JS_Eval is not subject to the hooks
+    JS_SetDynamicCodeHooks(rt, &hooks, &s);
+    // the brand is invisible to JS
+    dynamic_code_expect(ctx, "Reflect.ownKeys(trusted('1')).length", 0);
+    // direct eval
+    dynamic_code_expect_throw(ctx, "eval('1+1')", "TypeError");
+    assert(JS_COMPILE_DIRECT_EVAL == s.type);
+    assert(!strcmp(s.code_string, "1+1"));
+    dynamic_code_expect(ctx, "eval(trusted('2+2'))", 4);
+    assert(JS_COMPILE_DIRECT_EVAL == s.type);
+    assert(!strcmp(s.code_string, "2+2"));
+    dynamic_code_expect(ctx, "(function() { let x = 5; return eval(trusted('x')) })()", 5);
+    dynamic_code_expect(ctx, "eval.apply(null, [trusted('6')])", 6);
+    assert(JS_COMPILE_INDIRECT_EVAL == s.type);
+    // indirect eval
+    dynamic_code_expect_throw(ctx, "(0, eval)('1+1')", "TypeError");
+    assert(JS_COMPILE_INDIRECT_EVAL == s.type);
+    dynamic_code_expect(ctx, "(0, eval)(trusted('3+4'))", 7);
+    assert(JS_COMPILE_INDIRECT_EVAL == s.type);
+    // non-code values are returned as-is, without a compile check
+    s.compile_calls = 0;
+    s.get_calls = 0;
+    dynamic_code_expect(ctx, "eval(8)", 8);
+    dynamic_code_expect(ctx, "let o = {}; +(eval(o) === o)", 1);
+    dynamic_code_expect(ctx, "let p = {[Symbol('trusted')]: '1'}; +(eval(p) === p)", 1);
+    assert(0 == s.compile_calls);
+    assert(2 == s.get_calls);
+    // function constructors
+    dynamic_code_expect_throw(ctx, "Function('return 1')", "TypeError");
+    assert(JS_COMPILE_FUNCTION == s.type);
+    assert(0 == s.param_count);
+    assert(!strcmp(s.body_string, "return 1"));
+    dynamic_code_expect_throw(ctx, "new Function()", "TypeError");
+    assert(0 == s.param_count);
+    assert(!strcmp(s.body_string, ""));
+    assert(!strcmp(s.code_string, "function anonymous(\n) {\n\n}"));
+    dynamic_code_expect_throw(ctx, "Function('a', trusted('return a'))", "TypeError");
+    assert(1 == s.param_count);
+    dynamic_code_expect(ctx, "Function(trusted('a'), trusted('b'), trusted('return a+b'))(40, 2)", 42);
+    assert(JS_COMPILE_FUNCTION == s.type);
+    assert(2 == s.param_count);
+    assert(!strcmp(s.code_string, "function anonymous(a,b\n) {\nreturn a+b\n}"));
+    assert(!strcmp(s.body_string, "return a+b"));
+    dynamic_code_expect(ctx, "Object.getPrototypeOf(function*(){}).constructor(trusted('yield 9'))().next().value", 9);
+    assert(!strcmp(s.code_string, "function* anonymous(\n) {\nyield 9\n}"));
+    dynamic_code_expect(ctx, "+(Object.getPrototypeOf(async function(){}).constructor(trusted('')) instanceof Function)", 1);
+    assert(!strcmp(s.code_string, "async function anonymous(\n) {\n\n}"));
+    dynamic_code_expect(ctx, "+(Object.getPrototypeOf(async function*(){}).constructor(trusted('')) instanceof Function)", 1);
+    assert(!strcmp(s.code_string, "async function* anonymous(\n) {\n\n}"));
+    // untrusted objects are converted with ToString before the check
+    dynamic_code_expect(ctx,
+                        "globalThis.n = 0;"
+                        "try { Function({toString() { n++; return 'x' }}, '') } catch {}"
+                        "n", 1);
+    // hook errors
+    s.throw_in_get = true;
+    dynamic_code_expect_throw(ctx, "eval(trusted('1'))", "RangeError");
+    dynamic_code_expect_throw(ctx, "Function(trusted('1'))", "RangeError");
+    s.throw_in_get = false;
+    s.fail_silently = true;
+    dynamic_code_expect_throw(ctx, "eval(trusted('1'))", "EvalError");
+    dynamic_code_expect_throw(ctx, "Function(trusted('1'))", "EvalError");
+    s.fail_silently = false;
+    // only get_code_for_eval
+    JS_SetDynamicCodeHooks(rt, &(JSDynamicCodeHooks){
+        .get_code_for_eval = dynamic_code_get,
+    }, &s);
+    dynamic_code_expect(ctx, "eval(trusted('10')) + eval('1')", 11);
+    // no hooks
+    JS_SetDynamicCodeHooks(rt, NULL, NULL);
+    dynamic_code_expect(ctx, "eval('1+1')", 2);
+    dynamic_code_expect(ctx, "let t = trusted('1'); +(eval(t) === t)", 1);
+    dynamic_code_expect(ctx, "Function('return 12')()", 12);
+    JS_FreeValue(ctx, s.brand);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 // https://github.com/quickjs-ng/quickjs/issues/1181
 // JS_NewContext() must fail cleanly, not crash or leak, whichever of its
 // allocations runs out of memory.
@@ -3118,6 +3327,7 @@ int main(void)
     new_typed_array();
     std_eval_interrupt_handler();
     private_symbols();
+    dynamic_code_hooks();
     new_context_low_memory();
     json_stringify_oom();
     map_across_contexts();

@@ -399,6 +399,9 @@ struct JSRuntime {
     JSHostPromiseRejectionTracker *host_promise_rejection_tracker;
     void *host_promise_rejection_tracker_opaque;
 
+    JSDynamicCodeHooks dynamic_code_hooks;
+    void *dynamic_code_hooks_opaque;
+
     struct list_head job_list; /* list of JSJobEntry.link */
 
     bool module_normalize_has_attr;
@@ -38775,22 +38778,92 @@ static JSValue JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
                               flags, scope_idx);
 }
 
-static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
-                             JSValueConst val, int flags, int scope_idx)
+// returns a string, JS_UNDEFINED if |obj| has no code, or JS_EXCEPTION
+static JSValue js_get_code_for_eval(JSContext *ctx, JSValueConst obj)
+{
+    JSRuntime *rt = ctx->rt;
+    JSValue code;
+
+    if (!JS_IsObject(obj) || !rt->dynamic_code_hooks.get_code_for_eval)
+        return JS_UNDEFINED;
+    code = rt->dynamic_code_hooks.get_code_for_eval(ctx, obj,
+                                                    rt->dynamic_code_hooks_opaque);
+    if (JS_IsException(code) || JS_IsString(code) || JS_IsUndefined(code))
+        return code;
+    JS_FreeValue(ctx, code);
+    return JS_ThrowTypeError(ctx, "get_code_for_eval returned a non-string");
+}
+
+static void JS_PRINTF_FORMAT_ATTR(2, 3)
+js_throw_eval_error(JSContext *ctx, JS_PRINTF_FORMAT const char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    JS_ThrowError(ctx, JS_EVAL_ERROR, fmt, ap);
+    va_end(ap);
+}
+
+static int js_ensure_can_compile(JSContext *ctx, const JSCompileInfo *info)
+{
+    JSRuntime *rt = ctx->rt;
+
+    if (!rt->dynamic_code_hooks.ensure_can_compile)
+        return 0;
+    if (!rt->dynamic_code_hooks.ensure_can_compile(ctx, info,
+                                                   rt->dynamic_code_hooks_opaque))
+        return 0;
+    // the hook should have thrown, throw an EvalError like browsers do
+    if (!JS_HasException(ctx))
+        js_throw_eval_error(ctx, "code generation from strings disallowed");
+    return -1;
+}
+
+static JSValue js_eval_string(JSContext *ctx, JSValueConst this_obj,
+                              JSValueConst val, int flags, int scope_idx)
 {
     JSValue ret;
     const char *str;
     size_t len;
 
-    if (!JS_IsString(val))
-        return js_dup(val);
     str = JS_ToCStringLen(ctx, &len, val);
     if (!str)
         return JS_EXCEPTION;
     ret = JS_EvalInternal(ctx, this_obj, str, len, "<input>", 1, flags, scope_idx);
     JS_FreeCString(ctx, str);
     return ret;
+}
 
+// PerformEval from the spec
+static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
+                             JSValueConst val, int flags, int scope_idx)
+{
+    JSCompileInfo info;
+    JSValue code, ret;
+
+    code = JS_UNDEFINED;
+    if (!JS_IsString(val)) {
+        code = js_get_code_for_eval(ctx, val);
+        if (JS_IsException(code))
+            return JS_EXCEPTION;
+        if (JS_IsUndefined(code))
+            return js_dup(val);
+    }
+    info = (JSCompileInfo){
+        .type = JS_COMPILE_INDIRECT_EVAL,
+        .code_string = JS_IsUndefined(code) ? val : code,
+        .body_string = JS_IsUndefined(code) ? val : code,
+        .body_arg = val,
+    };
+    if ((flags & JS_EVAL_TYPE_MASK) == JS_EVAL_TYPE_DIRECT)
+        info.type = JS_COMPILE_DIRECT_EVAL;
+    if (js_ensure_can_compile(ctx, &info)) {
+        JS_FreeValue(ctx, code);
+        return JS_EXCEPTION;
+    }
+    ret = js_eval_string(ctx, this_obj, info.code_string, flags, scope_idx);
+    JS_FreeValue(ctx, code);
+    return ret;
 }
 
 JSValue JS_EvalThis(JSContext *ctx, JSValueConst this_obj,
@@ -42883,14 +42956,37 @@ static JSValue js_function_proto(JSContext *ctx, JSValueConst this_val,
     return JS_UNDEFINED;
 }
 
+// CreateDynamicFunction from the spec
 /* XXX: add a specific eval mode so that Function("}), ({") is rejected */
 static JSValue js_function_constructor(JSContext *ctx, JSValueConst new_target,
                                        int argc, JSValueConst *argv, int magic)
 {
     JSFunctionKindEnum func_kind = magic;
-    int i, n, ret;
-    JSValue s, proto, obj = JS_UNDEFINED;
+    int i, n, ret, count;
+    JSValue s, code, proto, obj = JS_UNDEFINED;
+    JSValue *strs;
+    JSValueConst body_arg;
     StringBuffer b_s, *b = &b_s;
+    JSCompileInfo info;
+    JSString *p;
+
+    // the last element is the body, the others are the parameters
+    n = max_int(argc, 1);
+    strs = js_malloc(ctx, n * sizeof(*strs));
+    if (!strs)
+        return JS_EXCEPTION;
+    for(count = 0; count < argc; count++) {
+        code = js_get_code_for_eval(ctx, argv[count]);
+        if (JS_IsUndefined(code))
+            code = JS_ToString(ctx, argv[count]);
+        if (JS_IsException(code))
+            goto fail2;
+        strs[count] = code;
+    }
+    if (argc == 0)
+        strs[count++] = JS_AtomToString(ctx, JS_ATOM_empty_string);
+    n = count - 1; // number of parameters
+    body_arg = argc > 0 ? argv[n] : vc(strs)[n];
 
     string_buffer_init(ctx, b, 0);
     string_buffer_putc8(b, '(');
@@ -42905,26 +43001,51 @@ static JSValue js_function_constructor(JSContext *ctx, JSValueConst new_target,
     }
     string_buffer_puts8(b, " anonymous(");
 
-    n = argc - 1;
     for(i = 0; i < n; i++) {
         if (i != 0) {
             string_buffer_putc8(b, ',');
         }
-        if (string_buffer_concat_value(b, argv[i]))
+        if (string_buffer_concat_value(b, strs[i]))
             goto fail;
     }
     string_buffer_puts8(b, "\n) {\n");
-    if (n >= 0) {
-        if (string_buffer_concat_value(b, argv[n]))
-            goto fail;
-    }
+    if (string_buffer_concat_value(b, strs[n]))
+        goto fail;
     string_buffer_puts8(b, "\n})");
     s = string_buffer_end(b);
     if (JS_IsException(s))
-        goto fail1;
+        goto fail2;
 
-    obj = JS_EvalObject(ctx, ctx->global_obj, s, JS_EVAL_TYPE_INDIRECT, -1);
+    if (ctx->rt->dynamic_code_hooks.ensure_can_compile) {
+        // the hook sees the source text without the parentheses
+        p = JS_VALUE_GET_STRING(s);
+        code = js_sub_string(ctx, p, 1, p->len - 1);
+        if (JS_IsException(code)) {
+            JS_FreeValue(ctx, s);
+            goto fail2;
+        }
+        info = (JSCompileInfo){
+            .type = JS_COMPILE_FUNCTION,
+            .code_string = code,
+            .body_string = strs[n],
+            .body_arg = body_arg,
+            .param_count = n,
+            .param_strings = vc(strs),
+            .param_args = argv,
+        };
+        ret = js_ensure_can_compile(ctx, &info);
+        JS_FreeValue(ctx, code);
+        if (ret) {
+            JS_FreeValue(ctx, s);
+            goto fail2;
+        }
+    }
+
+    obj = js_eval_string(ctx, ctx->global_obj, s, JS_EVAL_TYPE_INDIRECT, -1);
     JS_FreeValue(ctx, s);
+    for(i = 0; i < count; i++)
+        JS_FreeValue(ctx, strs[i]);
+    js_free(ctx, strs);
     if (JS_IsException(obj))
         goto fail1;
     if (!JS_IsUndefined(new_target)) {
@@ -42949,6 +43070,11 @@ static JSValue js_function_constructor(JSContext *ctx, JSValueConst new_target,
 
  fail:
     string_buffer_free(b);
+ fail2:
+    for(i = 0; i < count; i++)
+        JS_FreeValue(ctx, strs[i]);
+    js_free(ctx, strs);
+    return JS_EXCEPTION;
  fail1:
     JS_FreeValue(ctx, obj);
     return JS_EXCEPTION;
@@ -56276,6 +56402,17 @@ void JS_SetHostPromiseRejectionTracker(JSRuntime *rt,
 {
     rt->host_promise_rejection_tracker = cb;
     rt->host_promise_rejection_tracker_opaque = opaque;
+}
+
+void JS_SetDynamicCodeHooks(JSRuntime *rt, const JSDynamicCodeHooks *hooks,
+                            void *opaque)
+{
+    memset(&rt->dynamic_code_hooks, 0, sizeof(rt->dynamic_code_hooks));
+    rt->dynamic_code_hooks_opaque = NULL;
+    if (hooks) {
+        rt->dynamic_code_hooks = *hooks;
+        rt->dynamic_code_hooks_opaque = opaque;
+    }
 }
 
 static void fulfill_or_reject_promise(JSContext *ctx, JSValueConst promise,
