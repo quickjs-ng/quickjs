@@ -115,6 +115,35 @@ with a `random_bytes` callback to supply them from elsewhere, for
 example to make runs reproducible. Creating a runtime or a context
 fails when no random bytes can be obtained.
 
+## Time
+
+`Date` and `performance` read the operating system's clocks and time
+zone. Platforms without a real-time clock, such as FreeRTOS on a
+microcontroller, can supply them through `JSRuntimeOptions` instead:
+
+- `realtime_clock` returns the current time in nanoseconds since the
+  Unix epoch. It is used by `Date.now()`, `new Date()`, `Date()` and
+  `performance.timeOrigin`.
+- `monotonic_clock` returns the current time in nanoseconds from any
+  starting point. Only the difference between two readings matters.
+  It is used by `performance.now()` and must not go backwards, so it
+  should not follow the real-time clock when that is adjusted.
+- `timezone_offset` returns the difference in minutes between UTC and
+  local time at a given time, in milliseconds since the Unix epoch,
+  with the sign of `Date.prototype.getTimezoneOffset()`: UTC+2 is
+  `-120`. Results beyond a day either way are clamped.
+
+The callbacks get `clock_opaque` as their first argument. A callback
+left `NULL` falls back to the operating system. They run on the thread
+that runs the runtime.
+
+Build with `QJS_DISABLE_OS_CLOCK` (CMake option of the same name, meson
+option `os_clock=false`) to drop the fallbacks, for platforms where
+`gettimeofday()`, `clock_gettime()` or `localtime_r()` don't link.
+Without a callback, the clocks then read zero and local time is UTC.
+`Atomics.wait()` still uses the operating system's clock in builds
+with threads.
+
 The maximum system stack size can be set with `JS_SetMaxStackSize()`.
 
 ## Execution timeout and interrupts

@@ -385,6 +385,11 @@ struct JSRuntime {
     JSRandomBytesFunc *random_bytes; // NULL: ask the operating system
     void *random_opaque;
 
+    JSClockFunc *realtime_clock;            // NULL: ask the operating system
+    JSClockFunc *monotonic_clock;           // NULL: ask the operating system
+    JSTimezoneOffsetFunc *timezone_offset;  // NULL: ask the operating system
+    void *clock_opaque;
+
     JSPromiseHook *promise_hook;
     void *promise_hook_opaque;
     // for smuggling the parent promise from js_promise_then
@@ -593,7 +598,7 @@ struct JSContext {
     JSValue global_obj; /* global object */
     JSValue global_var_obj; /* contains the global let/const definitions */
 
-    double time_origin;
+    int64_t monotonic_origin; // for performance.now()
 
     uint64_t random_state;
 
@@ -2384,6 +2389,12 @@ JSRuntime *JS_NewRuntime3(const JSRuntimeOptions *options)
 
     rt->random_bytes = random_bytes;
     rt->random_opaque = random_opaque;
+    if (options) {
+        rt->realtime_clock = options->realtime_clock;
+        rt->monotonic_clock = options->monotonic_clock;
+        rt->timezone_offset = options->timezone_offset;
+        rt->clock_opaque = options->clock_opaque;
+    }
     if (js_random_bytes(rt, random, sizeof(random)))
         goto fail;
     // the constants make for good multipliers when the bytes are not random
@@ -49639,9 +49650,35 @@ static const JSCFunctionListEntry js_math_obj[] = {
 
 /* Date */
 
+// Returns the current time in nanoseconds since the Unix epoch.
+static int64_t js_realtime_ns(JSRuntime *rt)
+{
+    if (rt->realtime_clock)
+        return rt->realtime_clock(rt->clock_opaque);
+#ifdef QJS_DISABLE_OS_CLOCK
+    return 0;
+#else
+    return js__gettimeofday_us() * 1000;
+#endif
+}
+
+// Returns the current time in nanoseconds. Only the difference between
+// two readings has meaning.
+static int64_t js_monotonic_ns(JSRuntime *rt)
+{
+    if (rt->monotonic_clock)
+        return rt->monotonic_clock(rt->clock_opaque);
+#ifdef QJS_DISABLE_OS_CLOCK
+    return 0;
+#else
+    return js__hrtime_ns();
+#endif
+}
+
+#ifndef QJS_DISABLE_OS_CLOCK
 /* OS dependent. d = argv[0] is in ms from 1970. Return the difference
    between UTC time and local time 'd' in minutes */
-static int getTimezoneOffset(int64_t time) {
+static int os_timezone_offset(int64_t time) {
 #if defined(_WIN32)
     DWORD r;
     TIME_ZONE_INFORMATION t;
@@ -49689,6 +49726,29 @@ static int getTimezoneOffset(int64_t time) {
 #else
     return -tm.tm_gmtoff / 60;
 #endif /* NO_TM_GMTOFF */
+#endif
+}
+#endif // QJS_DISABLE_OS_CLOCK
+
+// Returns the difference in minutes between UTC and local time at |time|,
+// in milliseconds since the Unix epoch.
+static int getTimezoneOffset(JSRuntime *rt, int64_t time)
+{
+    int offset;
+
+    if (rt->timezone_offset) {
+        offset = rt->timezone_offset(rt->clock_opaque, time);
+        // keep a misbehaving callback from pushing dates out of range
+        if (offset < -24 * 60)
+            offset = -24 * 60;
+        if (offset > 24 * 60)
+            offset = 24 * 60;
+        return offset;
+    }
+#ifdef QJS_DISABLE_OS_CLOCK
+    return 0;
+#else
+    return os_timezone_offset(time);
 #endif
 }
 
@@ -57943,7 +58003,7 @@ static __exception int get_date_fields(JSContext *ctx, JSValueConst obj,
     } else {
         d = dval;     /* assuming -8.64e15 <= dval <= -8.64e15 */
         if (is_local) {
-            tz = -getTimezoneOffset(d);
+            tz = -getTimezoneOffset(ctx->rt, d);
             d += tz * 60000;
         }
     }
@@ -57989,7 +58049,8 @@ static double time_clip(double t) {
 
 /* The spec mandates the use of 'double' and it specifies the order
    of the operations */
-static double set_date_fields(double fields[minimum_length(7)], int is_local) {
+static double set_date_fields(JSContext *ctx, double fields[minimum_length(7)],
+                              int is_local) {
     double y, m, dt, ym, mn, day, h, s, milli, time, tv;
     int yi, mi, i;
     int64_t days;
@@ -58043,7 +58104,7 @@ static double set_date_fields(double fields[minimum_length(7)], int is_local) {
     /* adjust for local time and clip */
     if (is_local) {
         int64_t ti = tv < INT64_MIN ? INT64_MIN : tv >= 0x1p63 ? INT64_MAX : (int64_t)tv;
-        tv += getTimezoneOffset(ti) * 60000;
+        tv += getTimezoneOffset(ctx->rt, ti) * 60000;
     }
     d = time_clip(tv);
 out:
@@ -58105,7 +58166,7 @@ static JSValue set_date_field(JSContext *ctx, JSValueConst this_val,
 
     /* a non-finite argument makes the new time value NaN */
     if (res && argc > 0)
-        d = set_date_fields(fields, is_local);
+        d = set_date_fields(ctx, fields, is_local);
 
     return JS_SetThisTimeValue(ctx, this_val, d);
 }
@@ -58228,9 +58289,9 @@ static JSValue get_date_string(JSContext *ctx, JSValueConst this_val,
     return js_new_string8_len(ctx, buf, pos);
 }
 
-/* OS dependent: return the UTC time in ms since 1970. */
-static int64_t date_now(void) {
-    return js__gettimeofday_us() / 1000;
+// Returns the current time in milliseconds since the Unix epoch.
+static int64_t date_now(JSContext *ctx) {
+    return floor_div_int64(js_realtime_ns(ctx->rt), 1000000);
 }
 
 static JSValue js_date_constructor(JSContext *ctx, JSValueConst new_target,
@@ -58247,7 +58308,7 @@ static JSValue js_date_constructor(JSContext *ctx, JSValueConst new_target,
     }
     n = argc;
     if (n == 0) {
-        val = date_now();
+        val = date_now(ctx);
     } else if (n == 1) {
         JSValue v, dv;
         if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_OBJECT) {
@@ -58285,7 +58346,7 @@ static JSValue js_date_constructor(JSContext *ctx, JSValueConst new_target,
             if (i == 0 && fields[0] >= 0 && fields[0] < 100)
                 fields[0] += 1900;
         }
-        val = (i == n) ? set_date_fields(fields, 1) : NAN;
+        val = (i == n) ? set_date_fields(ctx, fields, 1) : NAN;
     }
 has_val:
     rv = js_create_from_ctor(ctx, new_target, JS_CLASS_DATE);
@@ -58323,7 +58384,7 @@ static JSValue js_Date_UTC(JSContext *ctx, JSValueConst this_val,
         if (i == 0 && fields[0] >= 0 && fields[0] < 100)
             fields[0] += 1900;
     }
-    return js_float64(set_date_fields(fields, 0));
+    return js_float64(set_date_fields(ctx, fields, 0));
 }
 
 /* Date string parsing */
@@ -58782,7 +58843,7 @@ static JSValue js_Date_parse(JSContext *ctx, JSValueConst this_val,
         if (valid) {
             for(i = 0; i < 7; i++)
                 fields1[i] = fields[i];
-            d = set_date_fields(fields1, is_local) - fields[8] * 60000;
+            d = set_date_fields(ctx, fields1, is_local) - fields[8] * 60000;
             rv = js_float64(d);
         }
     }
@@ -58794,7 +58855,7 @@ static JSValue js_Date_now(JSContext *ctx, JSValueConst this_val,
                            int argc, JSValueConst *argv)
 {
     // now()
-    return js_int64(date_now());
+    return js_int64(date_now(ctx));
 }
 
 static JSValue js_date_Symbol_toPrimitive(JSContext *ctx, JSValueConst this_val,
@@ -58841,7 +58902,7 @@ static JSValue js_date_getTimezoneOffset(JSContext *ctx, JSValueConst this_val,
         return JS_NAN;
     else
         /* assuming -8.64e15 <= v <= -8.64e15 */
-        return js_int64(getTimezoneOffset((int64_t)trunc(v)));
+        return js_int64(getTimezoneOffset(ctx->rt, (int64_t)trunc(v)));
 }
 
 static JSValue js_date_getTime(JSContext *ctx, JSValueConst this_val,
@@ -63552,15 +63613,18 @@ int JS_AddIntrinsicTypedArrays(JSContext *ctx)
 
 /* Performance */
 
-static double js__now_ms(void)
+static double ns_to_ms(int64_t ns)
 {
-    uint64_t ns = js__hrtime_ns();
     return (double)(ns / 1000000) + (double)(ns % 1000000) / 1e6;
 }
 
 static JSValue js_perf_now(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
-    return js_float64(js__now_ms() - ctx->time_origin);
+    uint64_t ns;
+
+    // unsigned arithmetic because the embedder's clock may wrap around
+    ns = (uint64_t)js_monotonic_ns(ctx->rt) - (uint64_t)ctx->monotonic_origin;
+    return js_float64(ns_to_ms((int64_t)ns));
 }
 
 static const JSCFunctionListEntry js_perf_proto_funcs[] = {
@@ -63569,12 +63633,14 @@ static const JSCFunctionListEntry js_perf_proto_funcs[] = {
 
 int JS_AddPerformance(JSContext *ctx)
 {
-    ctx->time_origin = js__now_ms();
+    // timeOrigin is wall clock time, now() is relative to it but monotonic
+    ctx->monotonic_origin = js_monotonic_ns(ctx->rt);
+    double time_origin = ns_to_ms(js_realtime_ns(ctx->rt));
 
     JSValue performance = JS_NewObject(ctx);
     JS_SetPropertyFunctionList(ctx, performance, js_perf_proto_funcs, countof(js_perf_proto_funcs));
     JS_DefinePropertyValueStr(ctx, performance, "timeOrigin",
-                           js_float64(ctx->time_origin),
+                           js_float64(time_origin),
                            JS_PROP_ENUMERABLE);
     JS_DefinePropertyValueStr(ctx, ctx->global_obj, "performance",
                            js_dup(performance),
