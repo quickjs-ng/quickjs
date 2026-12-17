@@ -1216,6 +1216,43 @@ typedef void JSHostPromiseRejectionTracker(JSContext *ctx, JSValueConst promise,
                                            bool is_handled, void *opaque);
 JS_EXTERN void JS_SetHostPromiseRejectionTracker(JSRuntime *rt, JSHostPromiseRejectionTracker *cb, void *opaque);
 
+// Hooks for eval(), Function(), AsyncFunction(), GeneratorFunction() and
+// AsyncGeneratorFunction(), as described in the TC39 dynamic code brand
+// checks proposal. They are not called for JS_Eval() and other C APIs.
+typedef enum JSCompileType {
+    JS_COMPILE_DIRECT_EVAL,
+    JS_COMPILE_INDIRECT_EVAL,
+    JS_COMPILE_FUNCTION,
+} JSCompileType;
+
+typedef struct JSCompileInfo {
+    JSCompileType type;
+    JSValueConst code_string;    // source text that is about to be compiled
+    JSValueConst body_string;    // same as code_string for eval
+    JSValueConst body_arg;       // value passed to eval or last argument
+    int param_count;             // always zero for eval
+    JSValueConst *param_strings; // parameters, as strings
+    JSValueConst *param_args;    // parameters, as passed
+} JSCompileInfo;
+
+typedef struct JSDynamicCodeHooks {
+    // Called when eval() or a Function constructor gets an object.
+    // Return a string with the code to compile, JS_UNDEFINED to
+    // treat |obj| like a non-code value, or JS_EXCEPTION.
+    // May be NULL.
+    JSValue (*get_code_for_eval)(JSContext *ctx, JSValueConst obj,
+                                 void *opaque);
+    // Called before a string is compiled. Return 0 to allow it,
+    // or -1 with a pending exception to refuse it. May be NULL.
+    int (*ensure_can_compile)(JSContext *ctx, const JSCompileInfo *info,
+                              void *opaque);
+} JSDynamicCodeHooks;
+
+// |hooks| is copied, NULL removes the hooks
+JS_EXTERN void JS_SetDynamicCodeHooks(JSRuntime *rt,
+                                      const JSDynamicCodeHooks *hooks,
+                                      void *opaque);
+
 /* return != 0 if the JS code needs to be interrupted */
 typedef int JSInterruptHandler(JSContext *ctx, void *opaque);
 JS_EXTERN void JS_SetInterruptHandler(JSRuntime *rt, JSInterruptHandler *cb, void *opaque);
