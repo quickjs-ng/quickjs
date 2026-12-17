@@ -169,6 +169,10 @@ if not qjs_parser
   qjs_c_args += ['-DQJS_DISABLE_PARSER']
 endif
 
+if not get_option('os_clock')
+  qjs_c_args += ['-DQJS_DISABLE_OS_CLOCK']
+endif
+
 qjs_lib = library(
   'qjs',
   qjs_srcs,

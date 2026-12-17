@@ -2903,6 +2903,121 @@ static void random_bytes(void)
     }
 }
 
+struct clock_state {
+    int64_t realtime;
+    int64_t monotonic;
+    int timezone_offset;
+    int64_t timezone_time; // argument of the last timezone_offset call
+};
+
+static int64_t realtime_clock(void *opaque)
+{
+    struct clock_state *state = opaque;
+    return state->realtime;
+}
+
+static int64_t monotonic_clock(void *opaque)
+{
+    struct clock_state *state = opaque;
+    return state->monotonic;
+}
+
+static int timezone_offset(void *opaque, int64_t time)
+{
+    struct clock_state *state = opaque;
+
+    state->timezone_time = time;
+    return state->timezone_offset;
+}
+
+static void assert_js(JSContext *ctx, const char *code)
+{
+    JSValue ret;
+
+    ret = eval(ctx, code);
+    if (!JS_IsBool(ret))
+        assert(0 < JS_ToBool(ctx, ret));
+}
+
+static void embedder_clocks(void)
+{
+    struct clock_state state;
+    JSRuntimeOptions options;
+    JSContext *ctx;
+    JSRuntime *rt;
+
+    // the operating system is the default source
+    {
+        rt = new_runtime();
+        assert(rt);
+        ctx = JS_NewContext(rt);
+        assert(ctx);
+#ifdef QJS_DISABLE_OS_CLOCK
+        assert_js(ctx, "Date.now() === 0");
+        assert_js(ctx, "performance.timeOrigin === 0");
+        assert_js(ctx, "performance.now() === 0");
+        assert_js(ctx, "new Date().getTimezoneOffset() === 0");
+#else
+        assert_js(ctx, "Date.now() > Date.UTC(2020, 0, 1)");
+        // timeOrigin is wall clock time, not time since boot
+        assert_js(ctx, "Math.abs(Date.now() - performance.timeOrigin) < 60e3");
+        assert_js(ctx, "performance.now() >= 0");
+#endif
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+    // the embedder's callbacks replace it
+    {
+        memset(&state, 0, sizeof(state));
+        state.realtime = 1700000000123456789; // 2023-11-14T22:13:20.123Z
+        state.monotonic = 5000000000;
+        state.timezone_offset = -120;         // UTC+2
+        memset(&options, 0, sizeof(options));
+        options.version = JS_RUNTIME_OPTIONS_VERSION;
+        options.realtime_clock = realtime_clock;
+        options.monotonic_clock = monotonic_clock;
+        options.timezone_offset = timezone_offset;
+        options.clock_opaque = &state;
+        rt = JS_NewRuntime3(&options);
+        assert(rt);
+        JS_SetDumpFlags(rt, JS_ABORT_ON_LEAKS);
+        ctx = JS_NewContext(rt);
+        assert(ctx);
+        assert_js(ctx, "Date.now() === 1700000000123");
+        assert_js(ctx, "new Date().getTime() === 1700000000123");
+        assert_js(ctx, "new Date().getTimezoneOffset() === -120");
+        assert(1700000000123 == state.timezone_time);
+        assert_js(ctx, "Date() === 'Wed Nov 15 2023 00:13:20 GMT+0200'");
+        assert_js(ctx, "new Date(2023, 10, 15).getTime() === Date.UTC(2023, 10, 14, 22)");
+        assert_js(ctx, "performance.timeOrigin === 1700000000123.456789");
+        assert_js(ctx, "performance.now() === 0");
+        // the clocks are read every time
+        state.realtime += 1000000000;
+        state.monotonic += 1500000;
+        assert_js(ctx, "Date.now() === 1700000001123");
+        assert_js(ctx, "performance.now() === 1.5");
+        assert_js(ctx, "performance.timeOrigin === 1700000000123.456789");
+        // times before 1970 round down
+        state.realtime = -1;
+        assert_js(ctx, "Date.now() === -1");
+        // out of range offsets are clamped to a day
+        state.timezone_offset = 100000;
+        assert_js(ctx, "new Date(0).getTimezoneOffset() === 24 * 60");
+        assert(0 == state.timezone_time);
+        state.timezone_offset = -100000;
+        assert_js(ctx, "new Date(0).getTimezoneOffset() === -24 * 60");
+        JS_FreeContext(ctx);
+        // the monotonic clock may wrap around
+        state.monotonic = INT64_MAX;
+        ctx = JS_NewContext(rt);
+        assert(ctx);
+        state.monotonic = INT64_MIN + 999999;
+        assert_js(ctx, "performance.now() === 1");
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
 static int fill_random_bytes(void *opaque, uint8_t *buf, size_t len)
 {
     memset(buf, *(uint8_t *)opaque, len);
@@ -3012,5 +3127,6 @@ int main(void)
     regexp_class_strings_bytecode();
     new_context_creates_no_atoms();
     read_obj_rom_data();
+    embedder_clocks();
     return 0;
 }

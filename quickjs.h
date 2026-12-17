@@ -481,6 +481,14 @@ typedef struct JSMallocFunctions {
 // be unpredictable unless reproducible runs are wanted.
 typedef int JSRandomBytesFunc(void *opaque, uint8_t *buf, size_t len);
 
+// Returns the current time in nanoseconds.
+typedef int64_t JSClockFunc(void *opaque);
+
+// Returns the difference in minutes between UTC and local time at |time|,
+// in milliseconds since the Unix epoch. Positive west of UTC, like
+// Date.prototype.getTimezoneOffset(): UTC+2 is -120.
+typedef int JSTimezoneOffsetFunc(void *opaque, int64_t time);
+
 #define JS_RUNTIME_OPTIONS_VERSION 1
 
 typedef struct JSRuntimeOptions {
@@ -489,6 +497,10 @@ typedef struct JSRuntimeOptions {
     void *malloc_opaque;
     JSRandomBytesFunc *random_bytes;            // NULL == OS entropy source
     void *random_opaque;
+    JSClockFunc *realtime_clock;                // ns since Unix epoch; NULL == OS clock
+    JSClockFunc *monotonic_clock;               // ns, any origin; NULL == OS clock
+    JSTimezoneOffsetFunc *timezone_offset;      // NULL == OS time zone
+    void *clock_opaque;                         // passed to the three above
     // can add new fields in ABI-compatible manner by incrementing JS_RUNTIME_OPTIONS_VERSION
 } JSRuntimeOptions;
 

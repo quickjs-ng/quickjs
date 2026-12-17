@@ -47,6 +47,13 @@ Download quickjs-amalgam.zip from [Releases](https://github.com/quickjs-ng/quick
 To enable the std, os and bjson modules, compile quickjs-amalgam.c with
 `-DQJS_BUILD_LIBC`.
 
+## Platforms without a clock
+
+Compile with `-DQJS_DISABLE_OS_CLOCK` when the platform has no usable
+`gettimeofday()`, `clock_gettime()` or `localtime_r()`. The embedder
+then supplies the time through the `JSRuntimeOptions` callbacks; see
+the developer guide.
+
 ## Debug builds
 
 ```bash
