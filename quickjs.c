@@ -8562,8 +8562,9 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     i = 0;
 
     if (!JS_IsNull(ctx->error_ctor)) {
-        prepare = js_dup(ctx->error_prepare_stack);
-        has_prepare = JS_IsFunction(ctx, prepare);
+        has_prepare = JS_IsFunction(ctx, ctx->error_prepare_stack);
+        if (has_prepare)
+            prepare = js_dup(ctx->error_prepare_stack);
     }
 
     if (has_prepare) {
