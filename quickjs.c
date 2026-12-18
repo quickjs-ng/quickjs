@@ -834,6 +834,7 @@ typedef struct JSVarDef {
     uint8_t is_captured : 1;
     uint8_t is_static_private : 1; /* only used during private class field parsing */
     uint8_t var_kind : 4; /* see JSVarKindEnum */
+    uint8_t chain_indexed : 1; /* a JSScopeChainIndex starts here */
     /* if is_captured = true, provides the index of the corresponding
        JSVarRef on stack */
     uint16_t var_ref_idx;
@@ -22702,6 +22703,18 @@ typedef enum JSParseExportEnum {
     JS_PARSE_EXPORT_DEFAULT,
 } JSParseExportEnum;
 
+// atom -> index of the first element with that name in global_vars[] or
+// closure_var[], updated from the array before each lookup
+typedef struct JSNameIndex {
+    struct {
+        JSAtom atom;
+        int idx; // -1 = empty
+    } *htab;
+    int size; // power of two, 0 = not built
+    int count; // number of indexed elements
+    int n_special; // number of indexed _var_, _arg_var_ and _with_ names
+} JSNameIndex;
+
 typedef struct JSFunctionDef {
     JSContext *ctx;
     struct JSFunctionDef *parent;
@@ -22782,6 +22795,7 @@ typedef struct JSFunctionDef {
     int global_var_count;
     int global_var_size;
     JSGlobalVar *global_vars;
+    JSNameIndex global_vars_index;
 
     DynBuf byte_code;
     int last_opcode_pos; /* -1 if no last opcode */
@@ -22800,6 +22814,12 @@ typedef struct JSFunctionDef {
     int closure_var_count;
     int closure_var_size;
     JSClosureVar *closure_var;
+    JSNameIndex closure_var_index;
+
+    // indexes of long scope chains, see scope_chain_find()
+    struct JSScopeChainIndex *chain_index;
+    int chain_index_count;
+    int chain_index_next; // slot to reuse once all are used
 
     JumpSlot *jump_slots;
     int jump_size;
@@ -24677,6 +24697,97 @@ static int find_var_htab(JSFunctionDef *fd, JSAtom var_name)
     return -1; // pacify compiler
 }
 
+static void name_index_free(JSContext *ctx, JSNameIndex *ni)
+{
+    js_free_rt(ctx->rt, ni->htab);
+    memset(ni, 0, sizeof(*ni));
+}
+
+// index elements [ni->count, count) of an array whose elements have a
+// JSAtom at name_offset; false means the caller must scan the array
+static bool name_index_sync(JSContext *ctx, JSNameIndex *ni, const void *base,
+                            size_t elem_size, size_t name_offset, int count)
+{
+    uint32_t h, m;
+    int i, size;
+
+    if (count < ni->count)
+        name_index_free(ctx, ni);
+    if (ni->size == 0 && count < 32)
+        return false;
+    if (count * 2 > ni->size) {
+        size = 64;
+        while (size < count * 4)
+            size *= 2;
+        js_free_rt(ctx->rt, ni->htab);
+        ni->htab = js_malloc_rt(ctx->rt, size * sizeof(*ni->htab));
+        if (!ni->htab) {
+            memset(ni, 0, sizeof(*ni));
+            return false;
+        }
+        for (i = 0; i < size; i++)
+            ni->htab[i].idx = -1;
+        ni->size = size;
+        ni->count = 0;
+        ni->n_special = 0;
+    }
+    m = ni->size - 1;
+    for (i = ni->count; i < count; i++) {
+        JSAtom atom = *(const JSAtom *)((const uint8_t *)base +
+                                        i * elem_size + name_offset);
+        if (atom == JS_ATOM__var_ || atom == JS_ATOM__arg_var_ ||
+            atom == JS_ATOM__with_)
+            ni->n_special++;
+        for (h = hash32(atom); ni->htab[h & m].idx >= 0; h++) {
+            if (ni->htab[h & m].atom == atom)
+                goto next;
+        }
+        ni->htab[h & m].atom = atom;
+        ni->htab[h & m].idx = i;
+    next: ;
+    }
+    ni->count = count;
+    return true;
+}
+
+static int name_index_find(JSNameIndex *ni, JSAtom atom)
+{
+    uint32_t h, m = ni->size - 1;
+
+    for (h = hash32(atom); ni->htab[h & m].idx >= 0; h++) {
+        if (ni->htab[h & m].atom == atom)
+            return ni->htab[h & m].idx;
+    }
+    return -1;
+}
+
+static bool global_vars_index_sync(JSContext *ctx, JSFunctionDef *fd)
+{
+    return name_index_sync(ctx, &fd->global_vars_index, fd->global_vars,
+                           sizeof(fd->global_vars[0]),
+                           offsetof(JSGlobalVar, var_name), fd->global_var_count);
+}
+
+static bool closure_var_index_sync(JSContext *ctx, JSFunctionDef *fd)
+{
+    return name_index_sync(ctx, &fd->closure_var_index, fd->closure_var,
+                           sizeof(fd->closure_var[0]),
+                           offsetof(JSClosureVar, var_name), fd->closure_var_count);
+}
+
+// where a scan of closure_var[] for var_name can start: the first match if
+// there is no _var_, _arg_var_ or _with_ entry, else 0
+static int closure_var_scan_start(JSContext *ctx, JSFunctionDef *fd,
+                                  JSAtom var_name)
+{
+    int idx;
+
+    if (!closure_var_index_sync(ctx, fd) || fd->closure_var_index.n_special)
+        return 0;
+    idx = name_index_find(&fd->closure_var_index, var_name);
+    return idx < 0 ? fd->closure_var_count : idx;
+}
+
 /* return the variable index or -1 if not found,
    add ARGUMENT_VAR_OFFSET for argument variables */
 static int find_arg(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
@@ -24757,9 +24868,14 @@ static int find_var_in_child_scope(JSContext *ctx, JSFunctionDef *fd,
 }
 
 
-static JSGlobalVar *find_global_var(JSFunctionDef *fd, JSAtom name)
+static JSGlobalVar *find_global_var(JSContext *ctx, JSFunctionDef *fd,
+                                    JSAtom name)
 {
     int i;
+    if (global_vars_index_sync(ctx, fd)) {
+        i = name_index_find(&fd->global_vars_index, name);
+        return i < 0 ? NULL : &fd->global_vars[i];
+    }
     for(i = 0; i < fd->global_var_count; i++) {
         JSGlobalVar *hf = &fd->global_vars[i];
         if (hf->var_name == name)
@@ -24769,9 +24885,10 @@ static JSGlobalVar *find_global_var(JSFunctionDef *fd, JSAtom name)
 
 }
 
-static JSGlobalVar *find_lexical_global_var(JSFunctionDef *fd, JSAtom name)
+static JSGlobalVar *find_lexical_global_var(JSContext *ctx, JSFunctionDef *fd,
+                                            JSAtom name)
 {
-    JSGlobalVar *hf = find_global_var(fd, name);
+    JSGlobalVar *hf = find_global_var(ctx, fd, name);
     if (hf && hf->is_lexical)
         return hf;
     else
@@ -24791,10 +24908,181 @@ static int find_lexical_decl(JSContext *ctx, JSFunctionDef *fd, JSAtom name,
     }
 
     if (fd->is_eval && fd->eval_type == JS_EVAL_TYPE_GLOBAL) {
-        if (find_lexical_global_var(fd, name))
+        if (find_lexical_global_var(ctx, fd, name))
             return GLOBAL_VAR_OFFSET;
     }
     return -1;
+}
+
+// Scope chain lookups. The scoped variables of a function form linked
+// lists (vd->scope_next, always towards older variables) from each scope's
+// head. resolve_scope_var() walks them in every enclosing function for each
+// reference it resolves to a parent function, and has_with_scope() walks
+// them for each assignment and call in sloppy mode. A script wrapped in a
+// function puts its top-level declarations on those lists, so these walks
+// are quadratic in the number of declarations.
+//
+// Once a walk passes SCOPE_CHAIN_INDEX_MIN entries without an answer, the
+// chain from the walk's head gets a hash index: the first entry per name,
+// the idx the chain ends on, and whether a _with_ entry is on it (the
+// callers emit code for those on the way, so they keep walking). A later
+// walk that reaches an indexed head finishes in the index. A chain from a
+// given head does not change once built: new variables are prepended (a
+// new head), and only the scope linkage recompute in js_create_function()
+// rewrites scope_next, which drops the indexes. Every lookup returns what
+// the walk returns.
+#define SCOPE_CHAIN_INDEX_MIN 64
+#define SCOPE_CHAIN_INDEX_MAX 8
+
+typedef struct JSScopeChainIndex {
+    int head; // -1 = unused
+    int end; // idx the chain ends on: -1 or ARG_SCOPE_END
+    bool has_with;
+    int size; // power of two
+    struct {
+        JSAtom atom;
+        int idx; // first entry on the chain with that name, -1 = empty
+    } *htab;
+} JSScopeChainIndex;
+
+static void scope_chain_index_clear(JSContext *ctx, JSFunctionDef *fd,
+                                    JSScopeChainIndex *ci)
+{
+    if (ci->head >= 0 && ci->head < fd->var_count)
+        fd->vars[ci->head].chain_indexed = 0;
+    js_free_rt(ctx->rt, ci->htab);
+    memset(ci, 0, sizeof(*ci));
+    ci->head = -1;
+}
+
+static void scope_chain_index_free(JSContext *ctx, JSFunctionDef *fd)
+{
+    int i;
+
+    for (i = 0; i < fd->chain_index_count; i++)
+        scope_chain_index_clear(ctx, fd, &fd->chain_index[i]);
+    js_free_rt(ctx->rt, fd->chain_index);
+    fd->chain_index = NULL;
+    fd->chain_index_count = 0;
+    fd->chain_index_next = 0;
+}
+
+static JSScopeChainIndex *scope_chain_index_find(JSFunctionDef *fd, int head)
+{
+    int i;
+
+    for (i = 0; i < fd->chain_index_count; i++) {
+        if (fd->chain_index[i].head == head)
+            return &fd->chain_index[i];
+    }
+    return NULL;
+}
+
+static JSScopeChainIndex *scope_chain_index_build(JSContext *ctx,
+                                                  JSFunctionDef *fd, int head)
+{
+    JSScopeChainIndex *ci;
+    int i, n, idx, size;
+    uint32_t h, m;
+
+    if (!fd->chain_index) {
+        fd->chain_index = js_mallocz_rt(ctx->rt, sizeof(fd->chain_index[0]) *
+                                        SCOPE_CHAIN_INDEX_MAX);
+        if (!fd->chain_index)
+            return NULL;
+    }
+    if (fd->chain_index_count < SCOPE_CHAIN_INDEX_MAX) {
+        ci = &fd->chain_index[fd->chain_index_count++];
+    } else {
+        ci = &fd->chain_index[fd->chain_index_next];
+        fd->chain_index_next = (fd->chain_index_next + 1) %
+                               SCOPE_CHAIN_INDEX_MAX;
+        scope_chain_index_clear(ctx, fd, ci);
+    }
+    ci->head = -1;
+    n = 0;
+    for (idx = head; idx >= 0; idx = fd->vars[idx].scope_next)
+        n++;
+    size = 64;
+    while (size < n * 4)
+        size *= 2;
+    ci->htab = js_malloc_rt(ctx->rt, sizeof(ci->htab[0]) * size);
+    if (!ci->htab) {
+        scope_chain_index_clear(ctx, fd, ci);
+        return NULL;
+    }
+    ci->size = size;
+    for (i = 0; i < size; i++)
+        ci->htab[i].idx = -1;
+    ci->has_with = false;
+    m = size - 1;
+    for (idx = head; idx >= 0; idx = fd->vars[idx].scope_next) {
+        JSAtom atom = fd->vars[idx].var_name;
+        if (atom == JS_ATOM__with_)
+            ci->has_with = true;
+        for (h = hash32(atom); ci->htab[h & m].idx >= 0; h++) {
+            if (ci->htab[h & m].atom == atom)
+                goto next; // keep the first one
+        }
+        ci->htab[h & m].atom = atom;
+        ci->htab[h & m].idx = idx;
+    next: ;
+    }
+    ci->end = idx;
+    ci->head = head;
+    fd->vars[head].chain_indexed = 1;
+    return ci;
+}
+
+// Walk the scope chain from 'head' for 'name': *pidx = the first entry
+// named 'name' or -1, *pend = the idx the walk ends on (that entry, or -1
+// or ARG_SCOPE_END). Returns false when the caller must walk the chain
+// itself: there is a _with_ entry before the answer, or out of memory.
+static bool scope_chain_find(JSContext *ctx, JSFunctionDef *fd, int head,
+                             JSAtom name, int *pidx, int *pend)
+{
+    JSScopeChainIndex *ci;
+    JSVarDef *vd;
+    uint32_t h, m;
+    int idx, n;
+
+    n = 0;
+    for (idx = head; idx >= 0; idx = vd->scope_next) {
+        vd = &fd->vars[idx];
+        if (vd->chain_indexed && (ci = scope_chain_index_find(fd, idx)))
+            goto use_index;
+        if (vd->var_name == name) {
+            *pidx = *pend = idx;
+            return true;
+        }
+        if (vd->var_name == JS_ATOM__with_)
+            return false;
+        if (++n >= SCOPE_CHAIN_INDEX_MIN && name != JS_ATOM_NULL) {
+            // a long chain: index it from its head, which later walks
+            // from the same head or from a few newer variables reach first
+            ci = scope_chain_index_build(ctx, fd, head);
+            if (!ci)
+                return false;
+            goto use_index;
+        }
+    }
+    *pidx = -1;
+    *pend = idx;
+    return true;
+ use_index:
+    if (ci->has_with && name != JS_ATOM__with_)
+        return false;
+    m = ci->size - 1;
+    idx = -1;
+    for (h = hash32(name); ci->htab[h & m].idx >= 0; h++) {
+        if (ci->htab[h & m].atom == name) {
+            idx = ci->htab[h & m].idx;
+            break;
+        }
+    }
+    *pidx = idx;
+    *pend = idx >= 0 ? idx : ci->end;
+    return true;
 }
 
 static int push_scope(JSParseState *s) {
@@ -25062,7 +25350,7 @@ static int define_var(JSParseState *s, JSFunctionDef *fd, JSAtom name,
 
         if (fd->is_global_var) {
             JSGlobalVar *hf;
-            hf = find_global_var(fd, name);
+            hf = find_global_var(ctx, fd, name);
             if (hf && is_child_scope(ctx, fd, hf->scope_level,
                                      fd->scope_level)) {
                 return js_parse_error(s, "invalid redefinition of global identifier");
@@ -25114,7 +25402,7 @@ static int define_var(JSParseState *s, JSFunctionDef *fd, JSAtom name,
         }
         if (fd->is_global_var) {
             JSGlobalVar *hf;
-            hf = find_global_var(fd, name);
+            hf = find_global_var(ctx, fd, name);
             if (hf && hf->is_lexical && hf->scope_level == fd->scope_level &&
                 fd->eval_type == JS_EVAL_TYPE_MODULE) {
                 goto invalid_lexical_redefinition;
@@ -26632,6 +26920,13 @@ static bool has_with_scope(JSFunctionDef *s, int scope_level)
         /* no with in strict mode */
         if (!s->is_strict_mode) {
             int scope_idx = s->scopes[scope_level].first;
+            int idx, end;
+            if (scope_chain_find(s->ctx, s, scope_idx, JS_ATOM__with_,
+                                 &idx, &end)) {
+                if (idx >= 0)
+                    return true;
+                scope_idx = -1; // no _with_ on the chain
+            }
             while (scope_idx >= 0) {
                 JSVarDef *vd = &s->vars[scope_idx];
                 if (vd->var_name == JS_ATOM__with_)
@@ -33600,6 +33895,7 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
         js_free_function_def(ctx, fd1);
     }
 
+    scope_chain_index_free(ctx, fd); // before fd->vars: it clears marks there
     free_bytecode_atoms(ctx->rt, fd->byte_code.buf, fd->byte_code.size,
                         fd->use_short_opcodes);
     dbuf_free(&fd->byte_code);
@@ -33619,6 +33915,8 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
     }
     js_free(ctx, fd->vars);
     js_free(ctx, fd->vars_htab); // XXX can probably be freed earlier?
+    name_index_free(ctx, &fd->global_vars_index);
+    name_index_free(ctx, &fd->closure_var_index);
     for(i = 0; i < fd->arg_count; i++) {
         JS_FreeAtom(ctx, fd->args[i].var_name);
     }
@@ -34175,6 +34473,8 @@ static int find_closure_var(JSContext *ctx, JSFunctionDef *s,
                             JSAtom var_name)
 {
     int i;
+    if (closure_var_index_sync(ctx, s))
+        return name_index_find(&s->closure_var_index, var_name);
     for(i = 0; i < s->closure_var_count; i++) {
         JSClosureVar *cv = &s->closure_var[i];
         if (cv->var_name == var_name)
@@ -34600,6 +34900,17 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
     for (fd = s; fd->parent;) {
         scope_level = fd->parent_scope_level;
         fd = fd->parent;
+        if (scope_chain_find(ctx, fd, fd->scopes[scope_level].first, var_name,
+                             &var_idx, &idx)) {
+            if (var_idx >= 0 &&
+                (op == OP_scope_put_var || op == OP_scope_make_ref) &&
+                fd->vars[var_idx].is_const) {
+                dbuf_putc(bc, OP_throw_error);
+                dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+                dbuf_putc(bc, JS_THROW_VAR_RO);
+                goto done;
+            }
+        } else
         for (idx = fd->scopes[scope_level].first; idx >= 0;) {
             vd = &fd->vars[idx];
             if (vd->var_name == var_name) {
@@ -34682,7 +34993,8 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
         fd = s;
     if (var_idx < 0 && fd->is_eval) {
         int idx1;
-        for (idx1 = 0; idx1 < fd->closure_var_count; idx1++) {
+        for (idx1 = closure_var_scan_start(ctx, fd, var_name);
+             idx1 < fd->closure_var_count; idx1++) {
             JSClosureVar *cv = &fd->closure_var[idx1];
             if (var_name == cv->var_name) {
                 if (fd != s) {
@@ -35510,7 +35822,8 @@ static void instantiate_hoisted_definitions(JSContext *ctx, JSFunctionDef *s, Dy
            enclosing variables */
         /* If the outer function has a variable environment,
            create a property for the variable there */
-        for(idx = 0; idx < s->closure_var_count; idx++) {
+        for(idx = closure_var_scan_start(ctx, s, hf->var_name);
+            idx < s->closure_var_count; idx++) {
             JSClosureVar *cv = &s->closure_var[idx];
             if (cv->var_name == hf->var_name) {
                 has_closure = 2;
@@ -35706,7 +36019,8 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
         int flags;
 
         /* check if global variable (XXX: simplify) */
-        for(idx = 0; idx < s->closure_var_count; idx++) {
+        for(idx = closure_var_scan_start(ctx, s, hf->var_name);
+            idx < s->closure_var_count; idx++) {
             JSClosureVar *cv = &s->closure_var[idx];
             if (cv->var_name == hf->var_name) {
                 if (s->eval_type == JS_EVAL_TYPE_DIRECT &&
@@ -37550,6 +37864,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     int closure_var_offset, vardefs_offset;
 
     /* recompute scope linkage */
+    scope_chain_index_free(ctx, fd);
     for (scope = 0; scope < fd->scope_count; scope++) {
         fd->scopes[scope].first = -1;
     }
@@ -38040,7 +38355,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
     if (fd->is_eval && fd->eval_type == JS_EVAL_TYPE_MODULE &&
         (func_type == JS_PARSE_FUNC_STATEMENT || func_type == JS_PARSE_FUNC_VAR)) {
         JSGlobalVar *hf;
-        hf = find_global_var(fd, func_name);
+        hf = find_global_var(ctx, fd, func_name);
         /* XXX: should check scope chain */
         if (hf && hf->scope_level == fd->scope_level) {
             js_parse_error(s, "invalid redefinition of global identifier in module code");
@@ -38066,7 +38381,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
             /* avoid creating a lexical variable in the global
                scope. XXX: check annex B */
             JSGlobalVar *hf;
-            hf = find_global_var(fd, func_name);
+            hf = find_global_var(ctx, fd, func_name);
             /* XXX: should check scope chain */
             if (hf && hf->scope_level == fd->scope_level) {
                 js_parse_error(s, "invalid redefinition of global identifier");
