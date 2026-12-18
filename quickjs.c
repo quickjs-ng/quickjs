@@ -1231,6 +1231,30 @@ typedef struct JSCallSiteData {
     int col_num;
 } JSCallSiteData;
 
+typedef struct JSPromiseData {
+    JSPromiseStateEnum promise_state;
+    /* 0=fulfill, 1=reject, list of JSPromiseReactionData.link */
+    struct list_head promise_reactions[2];
+    bool is_handled;
+    JSValue promise_result;
+} JSPromiseData;
+
+typedef struct JSPromiseFunctionDataResolved {
+    int ref_count;
+    bool already_resolved;
+} JSPromiseFunctionDataResolved;
+
+typedef struct JSPromiseFunctionData {
+    JSValue promise;
+    JSPromiseFunctionDataResolved *presolved;
+} JSPromiseFunctionData;
+
+typedef struct JSPromiseReactionData {
+    struct list_head link; /* not used in promise_reaction_job */
+    JSValue resolving_funcs[2];
+    JSValue handler;
+} JSPromiseReactionData;
+
 enum {
     __JS_ATOM_NULL = JS_ATOM_NULL,
 #define DEF(name, str) JS_ATOM_ ## name,
@@ -8511,13 +8535,60 @@ static bool can_store_error_stack(JSValueConst obj)
 #define JS_BACKTRACE_FLAG_SINGLE_LEVEL     (1 << 1)
 #define JS_BACKTRACE_FLAG_FILTER_FUNC      (1 << 2)
 
+static bool js_is_async_function_frame(JSStackFrame *sf)
+{
+    JSObject *p;
+
+    p = JS_VALUE_GET_OBJ(sf->cur_func);
+    if (!js_class_has_bytecode(p->class_id))
+        return false;
+    if (!sf->cur_gc_obj)
+        return false;
+    return JS_GC_OBJ_TYPE_ASYNC_FUNCTION == JS_GC_TYPE(sf->cur_gc_obj);
+}
+
+// find the async function that's awaiting a promise from the
+// async funtion in |sf|, or NULL if there is more than one awaiter
+static JSStackFrame *js_async_caller_frame(JSStackFrame *sf)
+{
+    JSPromiseFunctionData *fd;
+    JSPromiseReactionData *rd;
+    JSAsyncFunctionData *s;
+    struct list_head *head;
+    JSPromiseData *pd;
+    JSObject *p;
+
+    if (!js_is_async_function_frame(sf))
+        return NULL;
+    s = container_of(sf->cur_gc_obj, JSAsyncFunctionData, header);
+    fd = JS_GetOpaque(s->resolving_funcs[0], JS_CLASS_PROMISE_RESOLVE_FUNCTION);
+    if (!fd)
+        return NULL;
+    pd = JS_GetOpaque(fd->promise, JS_CLASS_PROMISE);
+    if (!pd || pd->promise_state != JS_PROMISE_PENDING)
+        return NULL;
+    head = &pd->promise_reactions[0];
+    if (list_empty(head) || head->next->next != head) // exactly one awaiter
+        return NULL;
+    rd = list_entry(head->next, JSPromiseReactionData, link);
+    if (JS_VALUE_GET_TAG(rd->handler) != JS_TAG_OBJECT)
+        return NULL;
+    p = JS_VALUE_GET_OBJ(rd->handler);
+    if (p->class_id != JS_CLASS_ASYNC_FUNCTION_RESOLVE)
+        return NULL;
+    s = p->u.async_function_data;
+    if (!s->is_active)
+        return NULL;
+    return &s->func_state.frame;
+}
+
 /* if filename != NULL, an additional level is added with the filename
    and line number information (used for parse error). */
 static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                             JSValueConst filter_func, const char *filename,
                             int line_num, int col_num, int backtrace_flags)
 {
-    JSStackFrame *sf, *sf_start;
+    JSStackFrame *sf, *sf_start, *sf_next, *sf_async;
     JSValue stack, prepare, saved_exception, error_obj;
     DynBuf dbuf;
     const char *func_name_str;
@@ -8525,6 +8596,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     JSObject *p;
     JSFunctionBytecode *b;
     bool backtrace_barrier, has_prepare, has_filter_func;
+    bool is_async, in_async;
     JSRuntime *rt;
     JSCallSiteData csd[64];
     uint32_t i;
@@ -8602,7 +8674,24 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
         }
     }
 
-    for (sf = sf_start; sf != NULL && i < stack_trace_limit; sf = sf->prev_frame) {
+    // find async functions that are awaiting the outermost async function's
+    // promise; don't run JS code here, it can change the promise graph
+    sf_async = NULL;
+    in_async = false;
+    for (sf = sf_start; sf != NULL && i < stack_trace_limit; sf = sf_next) {
+        is_async = in_async;
+        if (in_async) {
+            sf_next = js_async_caller_frame(sf);
+        } else {
+            if (js_is_async_function_frame(sf))
+                sf_async = sf;
+            sf_next = sf->prev_frame;
+            if (!sf_next && sf_async) {
+                sf_next = js_async_caller_frame(sf_async);
+                in_async = true;
+            }
+        }
+
         if (backtrace_flags & JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL) {
             backtrace_flags &= ~JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL;
             continue;
@@ -8626,7 +8715,8 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                 str1 = "<anonymous>";
             else
                 str1 = func_name_str;
-            dbuf_printf(&dbuf, "    at %s", str1);
+            dbuf_putstr(&dbuf, is_async ? "    at async " : "    at ");
+            dbuf_putstr(&dbuf, str1);
             JS_FreeCString(ctx, func_name_str);
 
             if (b && sf->cur_pc) {
@@ -56253,30 +56343,6 @@ static const JSCFunctionListEntry js_async_disposable_stack_proto_funcs[] = {
 };
 
 /* Promise */
-
-typedef struct JSPromiseData {
-    JSPromiseStateEnum promise_state;
-    /* 0=fulfill, 1=reject, list of JSPromiseReactionData.link */
-    struct list_head promise_reactions[2];
-    bool is_handled;
-    JSValue promise_result;
-} JSPromiseData;
-
-typedef struct JSPromiseFunctionDataResolved {
-    int ref_count;
-    bool already_resolved;
-} JSPromiseFunctionDataResolved;
-
-typedef struct JSPromiseFunctionData {
-    JSValue promise;
-    JSPromiseFunctionDataResolved *presolved;
-} JSPromiseFunctionData;
-
-typedef struct JSPromiseReactionData {
-    struct list_head link; /* not used in promise_reaction_job */
-    JSValue resolving_funcs[2];
-    JSValue handler;
-} JSPromiseReactionData;
 
 JSPromiseStateEnum JS_PromiseState(JSContext *ctx, JSValueConst promise)
 {
