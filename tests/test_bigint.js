@@ -53,6 +53,14 @@ function test_bigint1()
     test_less(2.1, 3n);
     test_eq(Math.sqrt(4), 2n);
 
+    // different binary exponents
+    test_less(7.25, 14n);
+    test_less(7n, 15.5);
+    test_less(-14n, -7.25);
+    test_less(-15.5, -7n);
+    test_less(-1n, -0.5);
+    test_less(-(1n << 64n), -1.5);
+
     a = bigint_pow(3n, 100n);
     assert((a - 1n) != a);
     assert(a, 515377520732011331036461129765621272702107522001n);
