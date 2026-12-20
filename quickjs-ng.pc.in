@@ -1,0 +1,13 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+libdir=@QJS_PC_LIBDIR@
+includedir=@QJS_PC_INCLUDEDIR@
+
+have_parser=@QJS_PC_HAVE_PARSER@
+
+Name: quickjs-ng
+Description: QuickJS, the Next Generation: a mighty JavaScript engine
+URL: https://github.com/quickjs-ng/quickjs
+Version: @QJS_VERSION_MAJOR@.@QJS_VERSION_MINOR@.@QJS_VERSION_PATCH@
+Libs: -L${libdir} -lqjs
+Libs.private: @QJS_PC_LIBS_PRIVATE@
+Cflags: -I${includedir}@QJS_PC_CFLAGS@
