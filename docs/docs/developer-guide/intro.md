@@ -7,6 +7,87 @@ sidebar_position: 1
 The C API was designed to be simple and efficient. The C API is
 defined in the header `quickjs.h`.
 
+## Example
+
+This program creates a runtime and a context, makes a C function
+available to JavaScript, runs a script and prints its result or
+exception. The sections below explain each part.
+
+```c
+#include <stdio.h>
+#include "quickjs.h"
+
+// A C function that JavaScript code can call as add(a, b)
+static JSValue add(JSContext *ctx, JSValueConst this_val,
+                   int argc, JSValueConst *argv)
+{
+    double a, b;
+
+    if (JS_ToFloat64(ctx, &a, argv[0]))
+        return JS_EXCEPTION;
+    if (JS_ToFloat64(ctx, &b, argv[1]))
+        return JS_EXCEPTION;
+    return JS_NewFloat64(ctx, a + b);
+}
+
+static void print_value(JSContext *ctx, FILE *fp, JSValueConst val)
+{
+    const char *str = JS_ToCString(ctx, val);
+    fprintf(fp, "%s\n", str ? str : "(unprintable)");
+    JS_FreeCString(ctx, str);
+}
+
+int main(void)
+{
+    static const char code[] = "`1 + 2 = ${add(1, 2)}`";
+    JSRuntime *rt;
+    JSContext *ctx;
+    JSValue global, result, exception;
+    int ret;
+
+    rt = JS_NewRuntime();
+    if (!rt)
+        return 1;
+    ctx = JS_NewContext(rt);
+    if (!ctx) {
+        JS_FreeRuntime(rt);
+        return 1;
+    }
+
+    // globalThis.add = <C function>
+    // JS_SetPropertyStr takes ownership of the function object
+    global = JS_GetGlobalObject(ctx);
+    ret = JS_SetPropertyStr(ctx, global, "add",
+                            JS_NewCFunction(ctx, add, "add", 2));
+    JS_FreeValue(ctx, global);
+
+    if (ret < 0)
+        result = JS_EXCEPTION;
+    else
+        result = JS_Eval(ctx, code, sizeof(code) - 1, "<example>",
+                         JS_EVAL_TYPE_GLOBAL);
+
+    if (JS_IsException(result)) {
+        exception = JS_GetException(ctx);
+        print_value(ctx, stderr, exception);
+        JS_FreeValue(ctx, exception);
+        ret = 1;
+    } else {
+        print_value(ctx, stdout, result); // prints "1 + 2 = 3"
+        ret = 0;
+    }
+
+    JS_FreeValue(ctx, result);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return ret;
+}
+```
+
+Link it with `libqjs` and `-lm`. Every value the program got from the
+API is freed before the context, and the context before the runtime.
+`JS_FreeRuntime()` fails an assertion when objects are still alive.
+
 ## Runtime and contexts
 
 `JSRuntime` represents a JavaScript runtime corresponding to an
@@ -23,10 +104,33 @@ web browser.
 ## JSValue
 
 `JSValue` represents a JavaScript value which can be a primitive
-type or an object. Reference counting is used, so it is important to
-explicitly duplicate (`JS_DupValue()`, increment the reference
-count) or free (`JS_FreeValue()`, decrement the reference count)
-JSValues.
+type or an object. It is a small struct, or a 64-bit integer on 32-bit
+platforms, and is passed by value. Strings, symbols, bigints and
+objects are reference counted, so it is important to explicitly
+duplicate (`JS_DupValue()`, increment the reference count) or free
+(`JS_FreeValue()`, decrement the reference count) JSValues.
+
+The function signatures say who owns a value:
+
+- A returned `JSValue` belongs to the caller, who must free it with
+  `JS_FreeValue()` when done with it.
+- A `JSValue` parameter is taken over by the function. The caller must
+  not free it afterwards, even when the function fails. To keep using
+  the value, pass `JS_DupValue(ctx, val)` instead.
+- A `JSValueConst` parameter is borrowed. The function doesn't free it,
+  and the caller still owns it. In a C function called from JavaScript,
+  `this_val` and `argv` are borrowed too: duplicate a value to keep it
+  after the function returns.
+
+Numbers, booleans, `JS_UNDEFINED`, `JS_NULL` and `JS_EXCEPTION` are not
+reference counted, but freeing them is harmless, so code can treat all
+values the same way. Atoms (`JS_NewAtom()`, `JS_FreeAtom()`) and C
+strings (`JS_ToCString()`, `JS_FreeCString()`) follow the same rules.
+
+`JSValueConst` is normally the same type as `JSValue`. Compile with
+`-DJS_CHECK_JSVALUE` to make them distinct types, so that the compiler
+finds a `JSValueConst` passed where a `JSValue` is taken over. Such a
+build doesn't run; it is only for checking.
 
 ## C functions
 
@@ -170,6 +274,8 @@ to a given `JSRuntime`.
 
 Custom memory allocation functions can be provided with `JS_NewRuntime2()`.
 
+The maximum system stack size can be set with `JS_SetMaxStackSize()`.
+
 ## Random numbers
 
 The engine seeds its hash tables and `Math.random()` with random bytes
@@ -206,8 +312,6 @@ option `os_clock=false`) to drop the fallbacks, for platforms where
 Without a callback, the clocks then read zero and local time is UTC.
 `Atomics.wait()` still uses the operating system's clock in builds
 with threads.
-
-The maximum system stack size can be set with `JS_SetMaxStackSize()`.
 
 ## Execution timeout and interrupts
 
