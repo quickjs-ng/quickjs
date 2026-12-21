@@ -64,7 +64,7 @@ alongside the binary.
 $ qjs -c app.js -o app --exe qjs
 ```
 
-The resulting `app` binary will have the same runtime dependencies as the `qjs` binary. This is acomplished
+The resulting `app` binary will have the same runtime dependencies as the `qjs` binary. This is accomplished
 by compiling the target JavaScript file to bytecode and adding it a copy of the executable, with a little
 trailer to help locate it. `--exe` expects the absolute path to `qjs`, e.g., `~/bin/qjs` or `$HOME/bin/qjs`.
 
