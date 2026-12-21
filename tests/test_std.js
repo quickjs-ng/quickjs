@@ -250,9 +250,16 @@ function test_poll_handler_order()
     const second = os.pipe();
     const buf = new ArrayBuffer(1);
     let called = false;
-    const timeout = os.setTimeout(function () {
-        assert(called, true, "second pipe handler was not called");
-    }, 100);
+    let timeout
+    // start the clock when the event loop runs, not before the rest of
+    // this file, which can take longer than the timeout
+    os.setTimeout(function () {
+        if (called)
+            return
+        timeout = os.setTimeout(function () {
+            assert(called, true, "second pipe handler was not called")
+        }, 100)
+    }, 0)
 
     os.setReadHandler(first[0], function () {
         throw new Error("unexpected first pipe handler call");
