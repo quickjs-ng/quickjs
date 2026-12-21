@@ -122,3 +122,7 @@ Snapshotable JavaScript runtime that runs QuickJS-NG compiled to WebAssembly (WA
 ## [QuickJSEngine](https://github.com/sergey-kuzminov/QuickJSEngine)
 
 This is a lightweight JavaScript engine for Qt, designed as an alternative to QJSEngine for console applications or widget-based (QtWidgets) applications that do not use the QtQml library.
+
+## [quickjs-ng-kt](https://github.com/skrape-it/quickjs-ng-kt)
+
+A Kotlin Multiplatform wrapper for QuickJS-NG. A single Gradle dependency in `commonMain` lets you run JavaScript out of the box on Android, the JVM, Kotlin/Native (including iOS), Kotlin/JS, and Kotlin/WasmJS. Kotlin/WasmWASI uses a separate prebuilt engine module.
