@@ -145,6 +145,7 @@ qjs_srcs = files(
   'libregexp.c',
   'libunicode.c',
   'quickjs.c',
+  'quickjs-wasm.c',
 )
 qjs_hdrs = files(
   'quickjs.h',
@@ -181,6 +182,10 @@ endif
 if get_option('napi')
   qjs_c_args += ['-DQJS_ENABLE_NAPI']
   qjs_hdrs += files('js_native_api.h', 'js_native_api_types.h', 'node_api.h')
+endif
+
+if get_option('wasm')
+  qjs_c_args += ['-DQJS_ENABLE_WASM']
 endif
 
 qjs_lib = library(

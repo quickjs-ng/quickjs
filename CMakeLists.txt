@@ -52,6 +52,7 @@ xoption(QJS_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer (UBSan)" OFF)
 xoption(QJS_ENABLE_GC_STRESS "Force a full GC before every allocation (GC stress test)" OFF)
 xoption(QJS_ENABLE_REF_COUNT_SATURATION "Pin reference counts at INT_MAX instead of overflowing (leaks the object)" OFF)
 xoption(QJS_ENABLE_NAPI "Enable Node-API (experimental)" OFF)
+xoption(QJS_ENABLE_WASM "Enable WebAssembly support" OFF)
 # build only the engine library, no threads, Atomics or quickjs-libc
 xoption(QJS_FREERTOS "Build the qjs library for FreeRTOS" ${qjs__freertos_default})
 if(QJS_FREERTOS AND QJS_ENABLE_INSTALL)
@@ -294,6 +295,7 @@ set(qjs_sources
     libregexp.c
     libunicode.c
     quickjs.c
+    quickjs-wasm.c
 )
 
 if(QJS_BUILD_LIBC)
