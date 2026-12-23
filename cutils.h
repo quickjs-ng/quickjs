@@ -303,9 +303,17 @@ static inline int ctz32(unsigned int a)
 static inline int ctz64(uint64_t a)
 {
 #if defined(_MSC_VER) && !defined(__clang__)
+#if INTPTR_MAX == INT64_MAX
     unsigned long index;
     _BitScanForward64(&index, a);
     return index;
+#else
+    if ((unsigned)a) {
+        return ctz32((unsigned)a);
+    } else {
+        return ctz32((unsigned)(a >> 32)) + 32;
+    }
+#endif
 #else
     return __builtin_ctzll(a);
 #endif

@@ -11,5 +11,6 @@ cmake-*
 out/
 CMakeUserPresets.json
 fuzz
+fuzz-wasm
 .vscode/
 microbench*.txt

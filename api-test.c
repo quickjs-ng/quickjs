@@ -3279,6 +3279,88 @@ static void regexp_class_strings_bytecode(void)
     }
 }
 
+static void webassembly_intrinsic(void)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue ret;
+
+    ret = eval(ctx, "typeof WebAssembly === 'undefined'");
+    assert(JS_IsBool(ret));
+    assert(JS_ToBool(ctx, ret));
+#ifdef QJS_DISABLE_WASM
+    assert(-1 == JS_AddIntrinsicWebAssembly(ctx));
+    ret = JS_GetException(ctx);
+    assert(JS_IsError(ret));
+    JS_FreeValue(ctx, ret);
+    ret = eval(ctx, "typeof WebAssembly === 'undefined'");
+#else
+    assert(0 == JS_AddIntrinsicWebAssembly(ctx));
+    ret = eval(ctx, "typeof WebAssembly === 'object'");
+#endif
+    assert(JS_IsBool(ret));
+    assert(JS_ToBool(ctx, ret));
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+static void webassembly_interrupts(void)
+{
+#ifndef QJS_DISABLE_WASM
+    // (memory 1)
+    // (func $r (export "r") (param i32)
+    //   (if (local.get 0)
+    //     (then
+    //       (call $r (i32.sub (local.get 0) (i32.const 1)))
+    //       (call $r (i32.sub (local.get 0) (i32.const 1))))))
+    // (func (export "fill") (param i32)
+    //   (loop
+    //     (memory.fill (i32.const 0) (i32.const 0) (i32.const 65536))
+    //     (br_if 0 (local.tee 0 (i32.sub (local.get 0) (i32.const 1))))))
+    // (func (export "spin")
+    //   (loop (br 0)))
+    static const char setup_code[] =
+        "Object.assign(globalThis, new WebAssembly.Instance("
+        "  new WebAssembly.Module(new Uint8Array(["
+        "    0,0x61,0x73,0x6D,1,0,0,0,1,8,2,0x60,1,0x7F,0,0x60,0,0,3,4,3,0,0,"
+        "    1,5,3,1,0,1,7,0x13,3,1,0x72,0,0,4,0x66,0x69,0x6C,0x6C,0,1,4,"
+        "    0x73,0x70,0x69,0x6E,0,2,0x0A,0x39,3,0x15,0,0x20,0,4,0x40,0x20,0,"
+        "    0x41,1,0x6B,0x10,0,0x20,0,0x41,1,0x6B,0x10,0,0x0B,0x0B,0x19,0,3,"
+        "    0x40,0x41,0,0x41,0,0x41,0x80,0x80,4,0xFC,0x0B,0,0x20,0,0x41,1,"
+        "    0x6B,0x22,0,0x0D,0,0x0B,0x0B,7,0,3,0x40,0x0C,0,0x0B,0x0B"
+        "  ]))).exports)";
+    static const char *const tests[] = {
+        // the catch must not see the interrupt
+        "try { spin() } catch (e) {}",
+        // code without long-running loops must not run unchecked either
+        "r(20)",        // no loops, two million calls
+        "fill(5000)",   // too few iterations for the loop alone
+    };
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue ret;
+    int time;
+    size_t i;
+
+    assert(0 == JS_AddIntrinsicWebAssembly(ctx));
+    ret = eval(ctx, setup_code);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    JS_SetInterruptHandler(rt, timeout_interrupt_handler, &time);
+    for (i = 0; i < countof(tests); i++) {
+        time = 0;
+        ret = eval(ctx, tests[i]);
+        assert(time > MAX_TIME);
+        assert(JS_IsException(ret));
+        ret = JS_GetException(ctx);
+        assert(JS_IsUncatchableError(ret));
+        JS_FreeValue(ctx, ret);
+    }
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+#endif
+}
+
 int main(void)
 {
     cfunctions();
@@ -3338,5 +3420,7 @@ int main(void)
     new_context_creates_no_atoms();
     read_obj_rom_data();
     embedder_clocks();
+    webassembly_intrinsic();
+    webassembly_interrupts();
     return 0;
 }
