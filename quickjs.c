@@ -273,8 +273,17 @@ typedef struct JSMallocState {
 #endif
 #endif
 
-#if defined(__SANITIZE_ADDRESS__) || defined(FORCE_GC_AT_MALLOC)
+// only clang has MSan
+#if defined(__has_feature)
+#if __has_feature(memory_sanitizer)
+#define JS_MEMORY_SANITIZER 1
+#endif
+#endif
+
+#if defined(__SANITIZE_ADDRESS__) || defined(JS_MEMORY_SANITIZER) || \
+    defined(FORCE_GC_AT_MALLOC)
 // one allocation per block, so ASan and GC stress tests catch use-after-free
+// and MSan knows that a block that is used again is uninitialized
 #define JS_ARENA_LARGE_BLOCKS_ONLY 1
 #else
 #define JS_ARENA_LARGE_BLOCKS_ONLY 0
