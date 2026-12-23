@@ -469,8 +469,11 @@ static void enumerate_tests(const char *path)
     namelist_t *lp = &test_list;
     int start = lp->count;
     find_test_files(path);
-    qsort(lp->array + start, lp->count - start, sizeof(*lp->array),
-          namelist_cmp_indirect);
+    // |lp->array| is NULL when no test has been found yet
+    if (lp->count > start) {
+        qsort(lp->array + start, lp->count - start, sizeof(*lp->array),
+              namelist_cmp_indirect);
+    }
 }
 
 static JSValue js_print_262(JSContext *ctx, JSValueConst this_val,
