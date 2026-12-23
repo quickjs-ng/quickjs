@@ -173,6 +173,11 @@ if not get_option('os_clock')
   qjs_c_args += ['-DQJS_DISABLE_OS_CLOCK']
 endif
 
+if get_option('napi')
+  qjs_c_args += ['-DQJS_ENABLE_NAPI']
+  qjs_hdrs += files('js_native_api.h', 'js_native_api_types.h', 'node_api.h')
+endif
+
 qjs_lib = library(
   'qjs',
   qjs_srcs,

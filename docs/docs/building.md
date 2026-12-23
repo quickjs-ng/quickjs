@@ -54,6 +54,28 @@ Compile with `-DQJS_DISABLE_OS_CLOCK` when the platform has no usable
 then supplies the time through the `JSRuntimeOptions` callbacks; see
 the developer guide.
 
+## Node-API
+
+Support for [Node-API](https://nodejs.org/api/n-api.html) addons is
+experimental and off by default. Enable it with the `QJS_ENABLE_NAPI`
+CMake option:
+
+```bash
+make QJS_ENABLE_NAPI=ON
+```
+
+With meson the option is `-Dnapi=true`. For an amalgamated build, compile
+quickjs-amalgam.c with `-DQJS_ENABLE_NAPI`.
+
+Addons are compiled against `node_api.h`, `js_native_api.h` and
+`js_native_api_types.h`. They are installed with QuickJS when the option
+is on, and are part of quickjs-amalgam.zip.
+
+`qjs --napi` loads addons; see [the CLI tools](./cli). Embedders load
+them with `JS_NewNapiAddon()`; see the developer guide.
+
+`make test-napi` builds the test addons and runs their tests.
+
 ## Debug builds
 
 ```bash

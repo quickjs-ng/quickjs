@@ -40,6 +40,15 @@
 #include <mimalloc.h>
 #endif
 
+#ifdef QJS_ENABLE_NAPI
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+#include "node_api.h"
+#endif // QJS_ENABLE_NAPI
+
 extern const uint8_t qjsc_repl[];
 extern const uint32_t qjsc_repl_size;
 extern const uint8_t qjsc_standalone[];
@@ -61,6 +70,157 @@ static char **qjs__argv;
 static const char trailer_magic[] = "quickjs2";
 static const int trailer_magic_size = sizeof(trailer_magic) - 1;
 static const int trailer_size = TRAILER_SIZE;
+
+#ifdef QJS_ENABLE_NAPI
+// only set while js_napi() loads an addon
+static struct {
+    JSContext *ctx;
+    JSValue exports;
+} napi;
+
+NAPI_EXTERN void napi_module_register(napi_module *nm)
+{
+    if (napi.ctx && JS_IsUninitialized(napi.exports))
+        napi.exports = JS_NewNapiAddon(napi.ctx, nm->nm_register_func);
+}
+
+NAPI_EXTERN
+napi_status napi_get_node_version(napi_env env,
+                                  const napi_node_version **version)
+{
+    static const napi_node_version v = {
+        QJS_VERSION_MAJOR, QJS_VERSION_MINOR, QJS_VERSION_PATCH, "quickjs-ng",
+    };
+    if (!env || !version)
+        return napi_invalid_arg;
+    *version = &v;
+    return napi_ok;
+}
+
+NAPI_EXTERN
+napi_status napi_create_buffer(napi_env env, size_t size, void **data,
+                               napi_value *result)
+{
+    napi_value ab;
+    napi_status status;
+
+    status = napi_create_arraybuffer(env, size, data, &ab);
+    if (status == napi_ok) {
+        status = napi_create_typedarray(env, napi_uint8_array, size, ab, 0,
+                                        result);
+    }
+    return status;
+}
+
+NAPI_EXTERN
+napi_status napi_create_external_buffer(napi_env env, size_t length,
+                                        void *data, napi_finalize finalize_cb,
+                                        void *finalize_hint,
+                                        napi_value *result)
+{
+    napi_value ab;
+    napi_status status;
+
+    status = napi_create_external_arraybuffer(env, data, length, finalize_cb,
+                                              finalize_hint, &ab);
+    if (status == napi_ok) {
+        status = napi_create_typedarray(env, napi_uint8_array, length, ab, 0,
+                                        result);
+    }
+    return status;
+}
+
+NAPI_EXTERN
+napi_status napi_create_buffer_copy(napi_env env, size_t length,
+                                    const void *data, void **result_data,
+                                    napi_value *result)
+{
+    napi_status status;
+    void *p;
+
+    status = napi_create_buffer(env, length, &p, result);
+    if (status != napi_ok)
+        return status;
+    if (length)
+        memcpy(p, data, length);
+    if (result_data)
+        *result_data = p;
+    return napi_ok;
+}
+
+NAPI_EXTERN
+napi_status napi_is_buffer(napi_env env, napi_value value, bool *result)
+{
+    napi_typedarray_type type;
+    napi_status status;
+
+    status = napi_is_typedarray(env, value, result);
+    if (status != napi_ok || !*result)
+        return status;
+    status = napi_get_typedarray_info(env, value, &type, NULL, NULL, NULL,
+                                      NULL);
+    *result = (status == napi_ok && type == napi_uint8_array);
+    return status;
+}
+
+NAPI_EXTERN
+napi_status napi_get_buffer_info(napi_env env, napi_value value, void **data,
+                                 size_t *length)
+{
+    napi_status status;
+    bool ok;
+
+    status = napi_is_buffer(env, value, &ok);
+    if (status != napi_ok)
+        return status;
+    if (!ok)
+        return napi_invalid_arg;
+    return napi_get_typedarray_info(env, value, NULL, length, data, NULL, NULL);
+}
+
+static JSValue js_napi(JSContext *ctx, JSValueConst this_val,
+                       int argc, JSValueConst *argv)
+{
+    static const char symbol[] = "napi_register_module_v1";
+    napi_addon_register_func init;
+    const char *filename;
+    char errmsg[128];
+    JSValue exports;
+    void *handle;
+
+    filename = JS_ToCString(ctx, argv[0]);
+    if (!filename)
+        return JS_EXCEPTION;
+    // old addons call napi_module_register() from a constructor function
+    napi.ctx = ctx;
+    napi.exports = JS_UNINITIALIZED;
+#ifdef _WIN32
+    handle = LoadLibraryA(filename);
+    if (!handle)
+        snprintf(errmsg, sizeof(errmsg), "error %lu", GetLastError());
+#else
+    handle = dlopen(filename, RTLD_LOCAL|RTLD_NOW);
+    if (!handle)
+        snprintf(errmsg, sizeof(errmsg), "%s", dlerror());
+#endif
+    exports = napi.exports;
+    napi.ctx = NULL;
+    JS_FreeCString(ctx, filename);
+    if (!handle)
+        return JS_ThrowPlainError(ctx, "%s", errmsg);
+    // like node, an addon that registered itself is not initialized twice
+    if (!JS_IsUninitialized(exports))
+        return exports;
+#ifdef _WIN32
+    *(void **)&init = (void *)GetProcAddress(handle, symbol);
+#else
+    *(void **)&init = dlsym(handle, symbol);
+#endif
+    if (!init)
+        return JS_ThrowPlainError(ctx, "module did not self-register");
+    return JS_NewNapiAddon(ctx, init);
+}
+#endif // QJS_ENABLE_NAPI
 
 static bool is_standalone(const char *exe)
 {
@@ -450,6 +610,9 @@ void help(int exit_status)
            "-d  --dump         dump the memory usage stats\n"
            "-D  --dump-flags   flags for dumping debug data (see DUMP_* defines)\n",
            JS_GetVersion());
+#ifdef QJS_ENABLE_NAPI
+    printf("    --napi         load Node-API addons with 'napi()'\n");
+#endif
     if (!emscripten_or_wasi)
         printf("-c  --compile FILE compile the given JS file as a standalone executable\n"
                "-o  --out FILE     output file for standalone executables\n"
@@ -482,6 +645,9 @@ int main(int argc, char **argv)
     int trace_memory = 0;
     int empty_run = 0;
     int module = -1;
+#ifdef QJS_ENABLE_NAPI
+    int load_napi = 0;
+#endif
     int load_std = 0;
     char *include_list[32];
     int i, include_count = 0;
@@ -583,6 +749,12 @@ int main(int argc, char **argv)
                 trace_memory++;
                 continue;
             }
+#ifdef QJS_ENABLE_NAPI
+            if (!strcmp(longopt, "napi")) {
+                load_napi = 1;
+                continue;
+            }
+#endif
             if (!strcmp(longopt, "std")) {
                 load_std = 1;
                 continue;
@@ -710,6 +882,15 @@ start:
                 "globalThis.os = os;\n";
             eval_buf(ctx, str, strlen(str), "<input>", JS_EVAL_TYPE_MODULE);
         }
+
+#ifdef QJS_ENABLE_NAPI
+        if (load_napi) {
+            JSValue global_obj = JS_GetGlobalObject(ctx);
+            JS_SetPropertyStr(ctx, global_obj, "napi",
+                              JS_NewCFunction(ctx, js_napi, "napi", 1));
+            JS_FreeValue(ctx, global_obj);
+        }
+#endif
 
         for(i = 0; i < include_count; i++) {
             if (eval_file(ctx, include_list[i], 0))
