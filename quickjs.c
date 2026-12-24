@@ -54148,8 +54148,7 @@ static int js_setlike_get_props(JSContext *ctx, JSValueConst setlike,
             JS_ThrowTypeError(ctx, ".size is not a legal size");
             return -1;
         }
-        d = trunc(d);
-        if (d < 0) {
+        if (d <= -1) { // per spec: ToIntegerOrInfinity(d) < 0
             JS_ThrowRangeError(ctx, ".size is not a legal size");
             return -1;
         }
