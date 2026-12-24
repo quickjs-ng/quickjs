@@ -64678,17 +64678,16 @@ static const JSClassShortDef js_domexception_class_def[] = {
     { JS_ATOM_DOMException, js_domexception_finalizer, js_domexception_mark }, /* JS_CLASS_DOM_EXCEPTION */
 };
 
-JSValue JS_PRINTF_FORMAT_ATTR(3, 4) JS_ThrowDOMException(JSContext *ctx, const char *name, JS_PRINTF_FORMAT const char *fmt, ...)
+static JSValue JS_PRINTF_FORMAT_ATTR(3, 0)
+js_make_domexception(JSContext *ctx, const char *name,
+                     JS_PRINTF_FORMAT const char *fmt, va_list ap)
 {
     JSValue obj, js_name, js_message;
     JSValueConst argv[2];
-    va_list ap;
     char buf[256];
 
     assert(JS_IsRegisteredClass(ctx->rt, JS_CLASS_DOM_EXCEPTION));
-    va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
-    va_end(ap);
     js_name = JS_NewString(ctx, name);
     if (JS_IsException(js_name))
         return JS_EXCEPTION;
@@ -64702,6 +64701,28 @@ JSValue JS_PRINTF_FORMAT_ATTR(3, 4) JS_ThrowDOMException(JSContext *ctx, const c
     obj = js_domexception_constructor0(ctx, JS_UNDEFINED, 2, argv, 0);
     JS_FreeValue(ctx, js_message);
     JS_FreeValue(ctx, js_name);
+    return obj;
+}
+
+JSValue JS_PRINTF_FORMAT_ATTR(3, 4) JS_NewDOMException(JSContext *ctx, const char *name, JS_PRINTF_FORMAT const char *fmt, ...)
+{
+    JSValue obj;
+    va_list ap;
+
+    va_start(ap, fmt);
+    obj = js_make_domexception(ctx, name, fmt, ap);
+    va_end(ap);
+    return obj;
+}
+
+JSValue JS_PRINTF_FORMAT_ATTR(3, 4) JS_ThrowDOMException(JSContext *ctx, const char *name, JS_PRINTF_FORMAT const char *fmt, ...)
+{
+    JSValue obj;
+    va_list ap;
+
+    va_start(ap, fmt);
+    obj = js_make_domexception(ctx, name, fmt, ap);
+    va_end(ap);
     if (JS_IsException(obj))
         return JS_EXCEPTION;
     return JS_Throw(ctx, obj);

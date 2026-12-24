@@ -106,6 +106,7 @@ Conventions:
 - [`JS_NewClassID`](#js_newclassid)
 - [`JS_NewContext`](#js_newcontext)
 - [`JS_NewContextRaw`](#js_newcontextraw)
+- [`JS_NewDOMException`](#js_newdomexception)
 - [`JS_NewFloat64`](#js_newfloat64)
 - [`JS_NewInt32`](#js_newint32)
 - [`JS_NewInt64`](#js_newint64)
@@ -140,6 +141,7 @@ Conventions:
 - [`JS_SetPropertyUint32`](#js_setpropertyuint32)
 - [`JS_SetRuntimeOpaque`](#js_setruntimeopaque)
 - [`JS_Throw`](#js_throw)
+- [`JS_ThrowDOMException`](#js_throwdomexception)
 - [`JS_ThrowInternalError`](#js_throwinternalerror)
 - [`JS_ThrowOutOfMemory`](#js_throwoutofmemory)
 - [`JS_ThrowPlainError`](#js_throwplainerror)
@@ -978,6 +980,15 @@ Creates a context without built-in objects. Add the ones you need with
 `JS_AddIntrinsicBaseObjects()`, which must come first, and the other
 `JS_AddIntrinsic*()` functions.
 
+### JS_NewDOMException
+
+```c
+JSValue JS_NewDOMException(JSContext *ctx, const char *name, const char *fmt, ...);
+```
+
+Creates a `DOMException` with a name like `"AbortError"` and a
+`printf`-style message, without throwing it.
+
 ### JS_NewFloat64
 
 ```c
@@ -1300,6 +1311,15 @@ JSValue JS_Throw(JSContext *ctx, JSValue obj);
 
 Throws `obj` and returns `JS_EXCEPTION`, so a C function can end with
 `return JS_Throw(ctx, obj);`. Takes ownership of `obj`.
+
+### JS_ThrowDOMException
+
+```c
+JSValue JS_ThrowDOMException(JSContext *ctx, const char *name, const char *fmt, ...);
+```
+
+Like [`JS_NewDOMException`](#js_newdomexception), but throws the object
+and returns `JS_EXCEPTION`.
 
 ### JS_ThrowInternalError
 
