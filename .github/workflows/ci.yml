@@ -160,6 +160,12 @@ jobs:
           git submodule update --init --checkout --depth 1
           make test262
 
+      - name: test wasm spec
+        if: ${{ matrix.config.runTest262 || matrix.config.configType == 'msan' }}
+        run: |
+          git submodule update --init --checkout --depth 1 wasm-spec
+          make wasm-spec
+
       - name: test standalone
         run: |
           ./build/qjs -c examples/hello.js -o hello

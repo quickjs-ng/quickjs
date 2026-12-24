@@ -288,6 +288,9 @@ static JSContext *JS_NewCustomContext(JSRuntime *rt)
     ctx = JS_NewContext(rt);
     if (!ctx)
         return NULL;
+    // fails when QuickJS is compiled with QJS_DISABLE_WASM
+    if (JS_AddIntrinsicWebAssembly(ctx))
+        JS_FreeValue(ctx, JS_GetException(ctx));
     /* system modules */
     js_init_module_std(ctx, "qjs:std");
     js_init_module_os(ctx, "qjs:os");

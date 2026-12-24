@@ -140,6 +140,7 @@ qjs_srcs = files(
   'libregexp.c',
   'libunicode.c',
   'quickjs.c',
+  'quickjs-wasm.c',
 )
 qjs_hdrs = files(
   'quickjs.h',
@@ -171,6 +172,10 @@ endif
 
 if not get_option('os_clock')
   qjs_c_args += ['-DQJS_DISABLE_OS_CLOCK']
+endif
+
+if not get_option('wasm')
+  qjs_c_args += ['-DQJS_DISABLE_WASM']
 endif
 
 qjs_lib = library(

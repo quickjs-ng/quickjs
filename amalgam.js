@@ -17,6 +17,8 @@ const quickjs_h = loadFile("quickjs.h")
 const quickjs_libc_c = loadFile("quickjs-libc.c")
 const quickjs_libc_h = loadFile("quickjs-libc.h")
 const quickjs_opcode_h = loadFile("quickjs-opcode.h")
+const quickjs_wasm_c = loadFile("quickjs-wasm.c")
+const quickjs_wasm_h = loadFile("quickjs-wasm.h")
 const gen_builtin_array_fromasync_h = loadFile("builtin-array-fromasync.h")
 const gen_builtin_iterator_zip_h = loadFile("builtin-iterator-zip.h")
 const gen_builtin_iterator_zip_keyed_h = loadFile("builtin-iterator-zip-keyed.h")
@@ -32,10 +34,12 @@ let source = "#if defined(QJS_BUILD_LIBC) && defined(__linux__) && !defined(_GNU
            + libregexp_h
            + libunicode_table_h
            + quickjs_h
+           + quickjs_wasm_h
            + quickjs_c
            + dtoa_c
            + libregexp_c
            + libunicode_c
+           + quickjs_wasm_c
            + "#ifdef QJS_BUILD_LIBC\n"
            + quickjs_libc_h
            + quickjs_libc_c

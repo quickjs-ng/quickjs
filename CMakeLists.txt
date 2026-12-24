@@ -45,6 +45,7 @@ xoption(QJS_BUILD_CLI_WITH_MIMALLOC "Build the qjs executable with mimalloc" OFF
 xoption(QJS_BUILD_CLI_WITH_STATIC_MIMALLOC "Build the qjs executable with mimalloc (statically linked)" OFF)
 xoption(QJS_DISABLE_PARSER "Disable JS source code parser" OFF)
 xoption(QJS_DISABLE_OS_CLOCK "Disable OS clock and time zone, use JSRuntimeOptions callbacks" OFF)
+xoption(QJS_DISABLE_WASM "Disable WebAssembly support" OFF)
 xoption(QJS_ENABLE_ASAN "Enable AddressSanitizer (ASan)" OFF)
 xoption(QJS_ENABLE_MSAN "Enable MemorySanitizer (MSan)" OFF)
 xoption(QJS_ENABLE_TSAN "Enable ThreadSanitizer (TSan)" OFF)
@@ -293,6 +294,7 @@ set(qjs_sources
     libregexp.c
     libunicode.c
     quickjs.c
+    quickjs-wasm.c
 )
 
 if(QJS_BUILD_LIBC)

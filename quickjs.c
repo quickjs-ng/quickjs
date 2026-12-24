@@ -46,6 +46,7 @@
 #include "list.h"
 #include "quickjs.h"
 #include "libregexp.h"
+#include "quickjs-wasm.h"
 #include "dtoa.h"
 
 #if defined(EMSCRIPTEN) || defined(_MSC_VER)
@@ -193,6 +194,14 @@ enum {
     JS_CLASS_DOM_EXCEPTION,
     JS_CLASS_CALL_SITE,
     JS_CLASS_RAWJSON,
+#ifndef QJS_DISABLE_WASM
+    JS_CLASS_WASM_MODULE,       // must be first of the wasm classes
+    JS_CLASS_WASM_INSTANCE,
+    JS_CLASS_WASM_MEMORY,
+    JS_CLASS_WASM_TABLE,
+    JS_CLASS_WASM_GLOBAL,
+    JS_CLASS_WASM_FUNCTION,
+#endif
 
     JS_CLASS_INIT_COUNT, /* last entry for predefined classes */
 };
@@ -370,6 +379,17 @@ struct JSRuntime {
     struct list_head tmp_obj_list; /* used during GC */
     JSGCPhaseEnum gc_phase : 8;
     size_t malloc_gc_threshold;
+#ifndef QJS_DISABLE_WASM
+    // refs that wasm code can still have on its stack, see js_wasm_scan()
+    struct JSWasmRef *wasm_pending;
+    uint32_t wasm_npending;
+    uint32_t wasm_pending_size;
+    uint32_t wasm_pending_limit;    // scan when the list is this long
+    uint32_t wasm_depth;
+    WasmStack wasm_stack;
+    // instances that the current GC cycle removal has finalized
+    struct JSWasmInstance *wasm_zombies;
+#endif
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
     struct list_head string_list; /* list of JSString.link */
 #endif
@@ -595,6 +615,9 @@ struct JSContext {
     JSValue regexp_ctor;
     JSValue promise_ctor;
     JSValue native_error_proto[JS_NATIVE_ERROR_COUNT];
+#ifndef QJS_DISABLE_WASM
+    JSValue wasm_error_proto[3]; // CompileError, LinkError, RuntimeError
+#endif
     JSValue error_ctor;
     JSValue error_back_trace;
     JSValue error_prepare_stack;
@@ -960,6 +983,7 @@ typedef struct JSArrayBuffer {
     uint8_t detached;
     uint8_t immutable;
     uint8_t shared; /* if shared, the array buffer cannot be detached */
+    uint8_t wasm_memory; // only the engine can detach it
     uint8_t *data; /* NULL if detached */
     struct list_head array_list;
     void *opaque;
@@ -1537,6 +1561,9 @@ static JSValue js_import_meta(JSContext *ctx);
 static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
                                  JSValueConst options);
 static void free_var_ref(JSRuntime *rt, JSVarRef *var_ref);
+#ifndef QJS_DISABLE_WASM
+static void js_wasm_free_zombies(JSRuntime *rt);
+#endif
 static void js_async_function_free(JSRuntime *rt, JSAsyncFunctionData *s);
 static void js_release_coro(JSRuntime *rt, JSGCObjectHeader *coro);
 static JSValue js_new_promise_capability(JSContext *ctx,
@@ -2417,6 +2444,9 @@ JSRuntime *JS_NewRuntime3(const JSRuntimeOptions *options)
     init_list_head(&rt->gc_obj_list);
     init_list_head(&rt->gc_zero_ref_count_list);
     rt->gc_phase = JS_GC_PHASE_NONE;
+#ifndef QJS_DISABLE_WASM
+    rt->wasm_stack.opaque = rt;
+#endif
 
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
     init_list_head(&rt->string_list);
@@ -2845,6 +2875,11 @@ void JS_FreeRuntime(JSRuntime *rt)
     init_list_head(&rt->job_list);
 
     JS_RunGC(rt);
+#ifndef QJS_DISABLE_WASM
+    wasm_stack_free(&rt->wasm_stack);
+    js_free_rt(rt, rt->wasm_pending);
+    rt->wasm_pending = NULL;
+#endif
 
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
     /* leaking objects */
@@ -3063,6 +3098,10 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->regexp_ctor = JS_NULL;
     ctx->promise_ctor = JS_NULL;
     ctx->error_ctor = JS_NULL;
+#ifndef QJS_DISABLE_WASM
+    for (i = 0; i < countof(ctx->wasm_error_proto); i++)
+        ctx->wasm_error_proto[i] = JS_UNDEFINED;
+#endif
     ctx->error_back_trace = JS_UNDEFINED;
     ctx->error_prepare_stack = JS_UNDEFINED;
     ctx->error_stack_trace_limit = js_int32(10);
@@ -3197,6 +3236,10 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
     for(i = 0; i < JS_NATIVE_ERROR_COUNT; i++) {
         JS_MarkValue(rt, ctx->native_error_proto[i], mark_func);
     }
+#ifndef QJS_DISABLE_WASM
+    for (i = 0; i < countof(ctx->wasm_error_proto); i++)
+        JS_MarkValue(rt, ctx->wasm_error_proto[i], mark_func);
+#endif
     JS_MarkValue(rt, ctx->error_ctor, mark_func);
     JS_MarkValue(rt, ctx->error_back_trace, mark_func);
     JS_MarkValue(rt, ctx->error_prepare_stack, mark_func);
@@ -3279,6 +3322,10 @@ void JS_FreeContext(JSContext *ctx)
     for(i = 0; i < JS_NATIVE_ERROR_COUNT; i++) {
         JS_FreeValue(ctx, ctx->native_error_proto[i]);
     }
+#ifndef QJS_DISABLE_WASM
+    for (i = 0; i < countof(ctx->wasm_error_proto); i++)
+        JS_FreeValue(ctx, ctx->wasm_error_proto[i]);
+#endif
     JS_FreeValue(ctx, ctx->error_ctor);
     JS_FreeValue(ctx, ctx->error_back_trace);
     JS_FreeValue(ctx, ctx->error_prepare_stack);
@@ -7829,6 +7876,9 @@ static void gc_free_cycles(JSRuntime *rt)
         }
     }
     rt->gc_phase = JS_GC_PHASE_NONE;
+#ifndef QJS_DISABLE_WASM
+    js_wasm_free_zombies(rt);
+#endif
 
     list_for_each_safe(el, el1, &rt->gc_zero_ref_count_list) {
         p = list_entry(el, JSGCObjectHeader, link);
@@ -39183,7 +39233,7 @@ typedef enum BCTagEnum {
     BC_TAG_SYMBOL,
 } BCTagEnum;
 
-#define BC_VERSION 30
+#define BC_VERSION 31
 
 typedef struct BCWriterState {
     JSContext *ctx;
@@ -60037,6 +60087,7 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
     init_list_head(&abuf->array_list);
     abuf->detached = false;
     abuf->immutable = false;
+    abuf->wasm_memory = false;
     abuf->shared = (class_id == JS_CLASS_SHARED_ARRAY_BUFFER);
     abuf->opaque = opaque;
     abuf->realloc_func = realloc_func;
@@ -60436,6 +60487,8 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
         return JS_EXCEPTION;
     if (abuf->immutable)
         return JS_ThrowTypeErrorImmutableArrayBuffer(ctx);
+    if (abuf->wasm_memory)
+        return JS_ThrowTypeError(ctx, "cannot transfer a WebAssembly.Memory buffer");
     if (abuf->detached)
         return JS_ThrowTypeErrorDetachedArrayBuffer(ctx);
     pmax_len = NULL;
@@ -65754,6 +65807,1922 @@ int JS_AddIntrinsicAToB(JSContext *ctx)
                                js_base64_funcs, countof(js_base64_funcs));
     return 0;
 }
+
+#ifndef QJS_DISABLE_WASM
+enum {
+    JS_WASM_COMPILE_ERROR,
+    JS_WASM_LINK_ERROR,
+    JS_WASM_RUNTIME_ERROR,
+};
+
+typedef struct JSWasmInstance {
+    struct JSWasmInstance *next;    // in |rt->wasm_zombies|
+    WasmInstance *inst;
+    JSObject *obj;          // the Instance object, not a counted reference
+    JSValue module;
+    JSValue exports;
+    JSValue *imports;       // by import index; host calls go through it
+    JSValue *funcs;         // function objects by index, made on demand
+    WasmFunction *hosts;    // imported JS functions, by import index
+    JSValue *refs;          // the Table and Global objects that hold refs
+    uint32_t nimports;
+    uint32_t nfuncs;
+    uint32_t nrefs;
+} JSWasmInstance;
+
+// An exported function. Not JS_NewCFunctionData(), function indices and
+// parameter counts don't fit in its record.
+typedef struct JSWasmFunc {
+    JSObject *owner;        // the Instance object
+    WasmFunction *f;
+} JSWasmFunc;
+
+typedef struct JSWasmMemory {
+    WasmMemory *mem;
+    JSValue buffer;
+} JSWasmMemory;
+
+// Externrefs are JS objects, or boxes for other values. A pointer to a
+// box has its low bit set. A funcref holds a reference to the Instance
+// object of its function. Every table and global that holds refs has a
+// JS object that reports them to the GC.
+typedef struct JSWasmBox {
+    JSValue val;
+    int ref_count;
+} JSWasmBox;
+
+static uint8_t js_wasm_empty_memory[1];
+
+void *wasm_realloc(void *opaque, void *ptr, size_t size)
+{
+    JSRuntime *rt = opaque;
+    return js_realloc_rt(rt, ptr, size);
+}
+
+bool wasm_interrupted(void *opaque)
+{
+    return lre_check_timeout(opaque);
+}
+
+static bool js_wasm_is_box(const void *ref)
+{
+    return (uintptr_t)ref & 1;
+}
+
+static JSWasmBox *js_wasm_box(void *ref)
+{
+    return (JSWasmBox *)((uintptr_t)ref - 1);
+}
+
+// The object that a ref of |type| holds a reference to, or a box.
+static void *js_wasm_ref_target(uint8_t type, void *ref)
+{
+    if (type == WASM_TYPE_FUNCREF)
+        return ((JSWasmInstance *)((WasmFunction *)ref)->user)->obj;
+    return ref;
+}
+
+static void js_wasm_release(JSRuntime *rt, uint8_t type, void *ref)
+{
+    JSWasmBox *b;
+
+    ref = js_wasm_ref_target(type, ref);
+    if (!js_wasm_is_box(ref)) {
+        JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_OBJECT, ref));
+        return;
+    }
+    b = js_wasm_box(ref);
+    if (--b->ref_count == 0) {
+        JS_FreeValueRT(rt, b->val);
+        js_free_rt(rt, b);
+    }
+}
+
+// Refs on the wasm stack aren't counted. A counted reference that is
+// given up while wasm code runs moves to the pending list, and stays
+// there for as long as the ref can be on the stack.
+typedef struct JSWasmRef {
+    void *ref;
+    uint8_t type;
+    bool live;
+} JSWasmRef;
+
+static void js_wasm_pend(JSRuntime *rt, uint8_t type, void *ref)
+{
+    uint32_t size;
+    JSWasmRef *p;
+
+    if (rt->wasm_npending == rt->wasm_pending_size) {
+        size = rt->wasm_pending_size + rt->wasm_pending_size / 2 + 16;
+        p = NULL;
+        if (size > rt->wasm_pending_size)
+            p = js_realloc_rt(rt, rt->wasm_pending, size * sizeof(*p));
+        if (!p)
+            return; // leak it, freeing it isn't safe
+        rt->wasm_pending = p;
+        rt->wasm_pending_size = size;
+    }
+    p = &rt->wasm_pending[rt->wasm_npending++];
+    p->ref = ref;
+    p->type = type;
+    p->live = false;
+}
+
+static int js_wasm_ref_cmp(const void *a, const void *b, void *opaque)
+{
+    uintptr_t x, y;
+
+    x = (uintptr_t)((const JSWasmRef *)a)->ref;
+    y = (uintptr_t)((const JSWasmRef *)b)->ref;
+    return (x > y) - (x < y);
+}
+
+// Marks the first of the |n| sorted pending refs that is equal to |ref|.
+static void js_wasm_mark_live(JSRuntime *rt, uint32_t n, uintptr_t ref)
+{
+    uint32_t lo, hi, mid;
+    JSWasmRef *p;
+
+    p = rt->wasm_pending;
+    lo = 0;
+    hi = n;
+    while (lo < hi) {
+        mid = lo + (hi - lo) / 2;
+        if ((uintptr_t)p[mid].ref < ref) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo < n && (uintptr_t)p[lo].ref == ref)
+        p[lo].live = true;
+}
+
+// Releases the pending refs that are not on the stack, and all but one
+// of those that are. A value that looks like a ref counts as one: values
+// have no type. Only safe when no C code has a ref that isn't counted
+// and isn't on the stack.
+static void js_wasm_scan(JSRuntime *rt)
+{
+    uint32_t i, k, n, top;
+    uintptr_t lo, hi, v;
+    JSWasmRef *p, t;
+    WasmStack *s;
+
+    n = rt->wasm_npending;
+    if (n == 0)
+        return;
+    p = rt->wasm_pending;
+    s = &rt->wasm_stack;
+    top = s->top;
+    if (top > 0 || s->nframes > 0) {
+        rqsort(p, n, sizeof(*p), js_wasm_ref_cmp, NULL);
+        lo = (uintptr_t)p[0].ref;
+        hi = (uintptr_t)p[n - 1].ref;
+        for (i = 0; i < top; i++) {
+            v = (uintptr_t)s->values[i].ref;
+            if (v >= lo && v <= hi)
+                js_wasm_mark_live(rt, n, v);
+        }
+        // a function that is running needn't be in a value
+        for (i = 0; i < s->nframes; i++)
+            js_wasm_mark_live(rt, n, (uintptr_t)s->frames[i].callee);
+    }
+    k = 0;
+    for (i = 0; i < n; i++) {
+        if (p[i].live) {
+            p[i].live = false;
+            t = p[k];
+            p[k++] = p[i];
+            p[i] = t;
+        }
+    }
+    // releasing can add refs to the list and move it, but must not scan
+    rt->wasm_pending_limit = UINT32_MAX;
+    for (i = k; i < n; i++) {
+        t = rt->wasm_pending[i];
+        js_wasm_release(rt, t.type, t.ref);
+    }
+    p = rt->wasm_pending;
+    memmove(&p[k], &p[n], (rt->wasm_npending - n) * sizeof(*p));
+    rt->wasm_npending -= n - k;
+    // amortizes the scan
+    rt->wasm_pending_limit = rt->wasm_npending +
+        max_uint32(max_uint32(rt->wasm_npending, top), 256);
+}
+
+static void js_wasm_poll(JSRuntime *rt)
+{
+    if (rt->wasm_npending >= rt->wasm_pending_limit)
+        js_wasm_scan(rt);
+}
+
+static void js_wasm_enter(JSRuntime *rt)
+{
+    rt->wasm_depth++;
+}
+
+static void js_wasm_leave(JSRuntime *rt)
+{
+    if (--rt->wasm_depth > 0) {
+        js_wasm_poll(rt);
+        return;
+    }
+    js_wasm_scan(rt); // the stack is empty
+    // calls from JS are frequent, keep a little memory around for them
+    if (rt->wasm_pending_size > 256) {
+        js_free_rt(rt, rt->wasm_pending);
+        rt->wasm_pending = NULL;
+        rt->wasm_pending_size = 0;
+    }
+    if (rt->wasm_stack.size > 1024)
+        wasm_stack_free(&rt->wasm_stack);
+}
+
+void wasm_ref_dup(void *opaque, uint8_t type, void *ref)
+{
+    ref = js_wasm_ref_target(type, ref);
+    if (js_wasm_is_box(ref)) {
+        js_wasm_box(ref)->ref_count++;
+    } else {
+        js_dup(JS_MKPTR(JS_TAG_OBJECT, ref));
+    }
+}
+
+void wasm_ref_free(void *opaque, uint8_t type, void *ref)
+{
+    JSRuntime *rt = opaque;
+
+    // nothing may go away while wasm code runs, except what the GC frees:
+    // that can't be on the stack
+    if (rt->wasm_depth == 0 || rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES) {
+        js_wasm_release(rt, type, ref);
+        return;
+    }
+    js_wasm_pend(rt, type, ref);
+    js_wasm_poll(rt);
+}
+
+static void js_wasm_mark_ref(JSRuntime *rt, uint8_t type, void *ref,
+                             JS_MarkFunc *mark_func)
+{
+    if (!ref)
+        return;
+    ref = js_wasm_ref_target(type, ref);
+    if (!js_wasm_is_box(ref)) // boxes hold no objects
+        JS_MarkValue(rt, JS_MKPTR(JS_TAG_OBJECT, ref), mark_func);
+}
+
+static JSValue js_wasm_throw(JSContext *ctx, int kind, const char *msg)
+{
+    JSValue obj, str;
+
+    obj = JS_NewObjectProtoClass(ctx, ctx->wasm_error_proto[kind],
+                                 JS_CLASS_ERROR);
+    if (JS_IsException(obj))
+        return obj;
+    str = JS_NewString(ctx, msg);
+    if (JS_IsException(str)) {
+        JS_FreeValue(ctx, obj);
+        return str;
+    }
+    JS_DefinePropertyValue(ctx, obj, JS_ATOM_message, str,
+                           JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, 0);
+    return JS_Throw(ctx, obj);
+}
+
+static JSValue js_wasm_throw_status(JSContext *ctx, int ret, const char *msg)
+{
+    switch (ret) {
+    case WASM_ERR_OOM:
+        return JS_ThrowOutOfMemory(ctx);
+    case WASM_ERR_COMPILE:
+        return js_wasm_throw(ctx, JS_WASM_COMPILE_ERROR, msg);
+    case WASM_ERR_LINK:
+        return js_wasm_throw(ctx, JS_WASM_LINK_ERROR, msg);
+    case WASM_ERR_TRAP:
+        return js_wasm_throw(ctx, JS_WASM_RUNTIME_ERROR, msg);
+    case WASM_ERR_EXHAUSTED:
+        return JS_ThrowStackOverflow(ctx);
+    case WASM_ERR_INTERRUPTED:
+        JS_ThrowInterrupted(ctx);
+        return JS_EXCEPTION;
+    default:
+        return JS_EXCEPTION; // WASM_ERR_HOST, the exception is pending
+    }
+}
+
+static JSAtom js_wasm_atom(JSContext *ctx, const char *s, uint32_t len)
+{
+    JSValue str;
+    JSAtom atom;
+
+    // not JS_NewAtomLen(), it doesn't decode UTF-8 when the atom exists
+    str = JS_NewStringLen(ctx, s, len);
+    if (JS_IsException(str))
+        return JS_ATOM_NULL;
+    atom = JS_ValueToAtom(ctx, str);
+    JS_FreeValue(ctx, str);
+    return atom;
+}
+
+// WebIDL [EnforceRange] unsigned long
+static int js_wasm_to_u32(JSContext *ctx, uint32_t *pres, JSValueConst val)
+{
+    double d;
+
+    if (JS_ToFloat64(ctx, &d, val))
+        return -1;
+    if (!isfinite(d) || d <= -1 || d >= 4294967296.0) {
+        JS_ThrowTypeError(ctx, "value out of range");
+        return -1;
+    }
+    *pres = (uint32_t)d;
+    return 0;
+}
+
+static JSValue js_wasm_func_value(JSContext *ctx, WasmFunction *f);
+static WasmFunction *js_wasm_get_func(JSValueConst val);
+
+// Refs belong to the pending list, so this must run between
+// js_wasm_enter() and js_wasm_leave(). The caller puts the ref on the
+// stack, or takes a reference, before anything can scan.
+static int js_wasm_to_value(JSContext *ctx, WasmValue *v, uint8_t type,
+                            JSValueConst val)
+{
+    JSWasmBox *b;
+    int64_t i64;
+    int32_t i32;
+    double d;
+
+    v->i64 = 0;
+    switch (type) {
+    case WASM_TYPE_FUNCREF:
+    case WASM_TYPE_EXTERNREF:
+        if (JS_IsNull(val))
+            break;
+        if (type == WASM_TYPE_FUNCREF) {
+            v->ref = js_wasm_get_func(val);
+            if (!v->ref) {
+                JS_ThrowTypeError(ctx, "not an exported WebAssembly function");
+                return -1;
+            }
+        } else if (JS_IsObject(val)) {
+            v->ref = JS_VALUE_GET_OBJ(val);
+        } else {
+            b = js_malloc(ctx, sizeof(*b));
+            if (!b)
+                return -1;
+            b->ref_count = 0;
+            b->val = js_dup(val);
+            v->ref = (void *)((uintptr_t)b | 1);
+        }
+        // no scan here, the ref is not on the stack yet
+        wasm_ref_dup(ctx->rt, type, v->ref);
+        js_wasm_pend(ctx->rt, type, v->ref);
+        break;
+    case WASM_TYPE_I32:
+        if (JS_ToInt32(ctx, &i32, val))
+            return -1;
+        v->i32 = i32;
+        break;
+    case WASM_TYPE_I64:
+        if (JS_ToBigInt64(ctx, &i64, val))
+            return -1;
+        v->i64 = i64;
+        break;
+    case WASM_TYPE_F32:
+        if (JS_ToFloat64(ctx, &d, val))
+            return -1;
+        v->f32 = d;
+        break;
+    default:
+        if (JS_ToFloat64(ctx, &d, val))
+            return -1;
+        v->f64 = d;
+        break;
+    }
+    return 0;
+}
+
+static JSValue js_wasm_from_value(JSContext *ctx, WasmValue v, uint8_t type)
+{
+    switch (type) {
+    case WASM_TYPE_FUNCREF:
+        if (!v.ref)
+            return JS_NULL;
+        return js_wasm_func_value(ctx, v.ref);
+    case WASM_TYPE_EXTERNREF:
+        if (!v.ref)
+            return JS_NULL;
+        if (js_wasm_is_box(v.ref))
+            return js_dup(js_wasm_box(v.ref)->val);
+        return js_dup(JS_MKPTR(JS_TAG_OBJECT, v.ref));
+    case WASM_TYPE_I32:
+        return js_int32(v.i32);
+    case WASM_TYPE_I64:
+        return JS_NewBigInt64(ctx, v.i64);
+    case WASM_TYPE_F32:
+        return js_float64(v.f32);
+    default:
+        return js_float64(v.f64);
+    }
+}
+
+static int js_wasm_type_from_string(JSContext *ctx, JSValueConst val)
+{
+    static const char names[][10] = {
+        "i32", "i64", "f32", "f64", "anyfunc", "funcref", "externref",
+    };
+    static const uint8_t types[] = {
+        WASM_TYPE_I32, WASM_TYPE_I64, WASM_TYPE_F32, WASM_TYPE_F64,
+        WASM_TYPE_FUNCREF, WASM_TYPE_FUNCREF, WASM_TYPE_EXTERNREF,
+    };
+    const char *s;
+    int i, type;
+
+    s = JS_ToCString(ctx, val);
+    if (!s)
+        return -1;
+    type = -1;
+    for (i = 0; i < countof(names); i++) {
+        if (!strcmp(s, names[i]))
+            type = types[i];
+    }
+    JS_FreeCString(ctx, s);
+    if (type < 0)
+        JS_ThrowTypeError(ctx, "invalid value type");
+    return type;
+}
+
+// WebIDL BufferSource. A detached buffer has no bytes, it is not an error.
+static int js_wasm_get_bytes(JSContext *ctx, JSValueConst obj,
+                             const uint8_t **pbuf, size_t *plen)
+{
+    JSArrayBuffer *abuf;
+    JSTypedArray *ta;
+    JSObject *p;
+
+    *pbuf = NULL;
+    *plen = 0;
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
+        goto fail;
+    p = JS_VALUE_GET_OBJ(obj);
+    if (p->class_id == JS_CLASS_ARRAY_BUFFER) {
+        abuf = p->u.array_buffer;
+        *pbuf = abuf->data;
+        *plen = abuf->byte_length;
+        return 0;
+    }
+    if (is_typed_array(p->class_id) || p->class_id == JS_CLASS_DATAVIEW) {
+        ta = p->u.typed_array;
+        abuf = ta->buffer->u.array_buffer;
+        if (abuf->shared)
+            goto fail;
+        if (p->class_id == JS_CLASS_DATAVIEW) {
+            if (dataview_is_oob(p))
+                return 0;
+            if (ta->track_rab) {
+                *plen = abuf->byte_length - ta->offset;
+            } else {
+                *plen = ta->length;
+            }
+        } else {
+            if (typed_array_is_oob(p))
+                return 0;
+            *plen = p->u.array.count;
+            *plen <<= typed_array_size_log2(p->class_id);
+        }
+        // |abuf->data| can be NULL when the buffer is empty
+        if (*plen)
+            *pbuf = abuf->data + ta->offset;
+        return 0;
+    }
+ fail:
+    JS_ThrowTypeError(ctx, "not an ArrayBuffer, TypedArray or DataView");
+    return -1;
+}
+
+static JSValue js_wasm_func_call(JSContext *ctx, JSValueConst func_obj,
+                                 JSValueConst this_val, int argc,
+                                 JSValueConst *argv, int flags)
+{
+    char errmsg[WASM_ERRMSG_SIZE];
+    WasmFunction *f;
+    JSValueConst arg;
+    JSValue ret, val;
+    uint32_t i, base;
+    WasmStack *s;
+    WasmValue v;
+    int status;
+
+    f = ((JSWasmFunc *)JS_GetOpaque(func_obj, JS_CLASS_WASM_FUNCTION))->f;
+    if (js_check_stack_overflow(ctx->rt, 0))
+        return JS_ThrowStackOverflow(ctx);
+    s = &ctx->rt->wasm_stack;
+    base = s->top;
+    status = wasm_stack_alloc(s, max_int(f->nparams, f->nresults));
+    if (status != WASM_OK)
+        return js_wasm_throw_status(ctx, status, "");
+    ret = JS_EXCEPTION;
+    js_wasm_enter(ctx->rt);
+    for (i = 0; i < f->nparams; i++) {
+        arg = i < argc ? argv[i] : JS_UNDEFINED;
+        if (js_wasm_to_value(ctx, &v, f->types[i], arg))
+            goto done;
+        // not through a pointer, the conversion can move the stack
+        s->values[base + i] = v;
+    }
+    status = wasm_call(s, f, base, &errmsg, ctx);
+    if (status != WASM_OK) {
+        js_wasm_throw_status(ctx, status, errmsg);
+        goto done;
+    }
+    if (f->nresults == 0) {
+        ret = JS_UNDEFINED;
+    } else if (f->nresults == 1) {
+        ret = js_wasm_from_value(ctx, s->values[base], f->types[f->nparams]);
+    } else {
+        ret = JS_NewArray(ctx);
+        for (i = 0; i < f->nresults && !JS_IsException(ret); i++) {
+            val = js_wasm_from_value(ctx, s->values[base + i],
+                                     f->types[f->nparams + i]);
+            if (JS_IsException(val) ||
+                JS_DefinePropertyValueUint32(ctx, ret, i, val,
+                                             JS_PROP_C_W_E) < 0) {
+                JS_FreeValue(ctx, ret);
+                ret = JS_EXCEPTION;
+            }
+        }
+    }
+ done:
+    s->top = base;
+    js_wasm_leave(ctx->rt);
+    return ret;
+}
+
+static WasmFunction *js_wasm_get_func(JSValueConst val)
+{
+    JSWasmFunc *wf;
+
+    wf = JS_GetOpaque(val, JS_CLASS_WASM_FUNCTION);
+    return wf ? wf->f : NULL;
+}
+
+static JSValue js_wasm_func_value(JSContext *ctx, WasmFunction *f)
+{
+    JSWasmInstance *o;
+    JSWasmFunc *wf;
+    JSValue obj;
+    JSAtom name;
+
+    o = f->user;
+    if (!JS_IsUndefined(o->funcs[f->index]))
+        return js_dup(o->funcs[f->index]);
+    obj = JS_NewObjectProtoClass(ctx, ctx->function_proto,
+                                 JS_CLASS_WASM_FUNCTION);
+    if (JS_IsException(obj))
+        return obj;
+    wf = js_malloc(ctx, sizeof(*wf));
+    if (!wf) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
+    wf->owner = o->obj;
+    wf->f = f;
+    js_dup(JS_MKPTR(JS_TAG_OBJECT, o->obj));
+    JS_SetOpaqueInternal(obj, wf);
+    name = JS_NewAtomUInt32(ctx, f->index);
+    if (name == JS_ATOM_NULL) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
+    js_function_set_properties(ctx, obj, name, f->nparams);
+    JS_FreeAtom(ctx, name);
+    o->funcs[f->index] = js_dup(obj);
+    return obj;
+}
+
+int wasm_host_call(void *opaque, WasmStack *s, WasmFunction *f, uint32_t base)
+{
+    JSValue argv_buf[8], *argv, ret, val;
+    JSContext *ctx = opaque;
+    JSWasmInstance *o;
+    uint32_t i, n;
+    WasmValue v;
+    int status;
+
+    o = f->user;
+    argv = argv_buf;
+    if (f->nparams > countof(argv_buf)) {
+        argv = js_malloc(ctx, f->nparams * sizeof(*argv));
+        if (!argv)
+            return WASM_ERR_HOST;
+    }
+    for (n = 0; n < f->nparams; n++) {
+        argv[n] = js_wasm_from_value(ctx, s->values[base + n], f->types[n]);
+        if (JS_IsException(argv[n]))
+            break;
+    }
+    ret = JS_EXCEPTION;
+    if (n == f->nparams)
+        ret = JS_Call(ctx, o->imports[f - o->hosts], JS_UNDEFINED, n, vc(argv));
+    for (i = 0; i < n; i++)
+        JS_FreeValue(ctx, argv[i]);
+    if (argv != argv_buf)
+        js_free(ctx, argv);
+    if (JS_IsException(ret))
+        return WASM_ERR_HOST;
+    // |s->values| can have moved, and moves when a conversion runs wasm code
+    status = WASM_OK;
+    if (f->nresults == 1) {
+        if (js_wasm_to_value(ctx, &v, f->types[f->nparams], ret)) {
+            status = WASM_ERR_HOST;
+        } else {
+            s->values[base] = v;
+        }
+    } else if (f->nresults > 1) {
+        val = iterator_to_array(ctx, ret);
+        JS_FreeValue(ctx, ret);
+        ret = val;
+        if (JS_IsException(ret))
+            return WASM_ERR_HOST;
+        // iterator_to_array() returns a fast array
+        if (JS_VALUE_GET_OBJ(ret)->u.array.count != f->nresults) {
+            JS_ThrowTypeError(ctx, "wrong number of results");
+            status = WASM_ERR_HOST;
+        }
+        for (i = 0; i < f->nresults && status == WASM_OK; i++) {
+            val = JS_VALUE_GET_OBJ(ret)->u.array.u.values[i];
+            if (js_wasm_to_value(ctx, &v, f->types[f->nparams + i], val)) {
+                status = WASM_ERR_HOST;
+            } else {
+                s->values[base + i] = v;
+            }
+        }
+    }
+    JS_FreeValue(ctx, ret);
+    js_wasm_poll(ctx->rt);
+    return status;
+}
+
+static void js_wasm_buffer_free(JSRuntime *rt, void *opaque, void *ptr)
+{
+    wasm_memory_unref(opaque);
+}
+
+static void *js_wasm_buffer_realloc(JSRuntime *rt, void *opaque, void *ptr,
+                                    size_t size)
+{
+    if (size == 0)
+        js_wasm_buffer_free(rt, opaque, ptr);
+    return NULL; // only detaching is allowed
+}
+
+static void js_wasm_memory_refresh(JSContext *ctx, JSWasmMemory *jm)
+{
+    if (JS_IsUndefined(jm->buffer))
+        return;
+    JS_DetachArrayBuffer(ctx, jm->buffer);
+    JS_FreeValue(ctx, jm->buffer);
+    jm->buffer = JS_UNDEFINED;
+}
+
+void wasm_memory_grown(void *opaque, WasmMemory *mem)
+{
+    JSWasmMemory *jm;
+
+    if (!mem->user)
+        return;
+    jm = JS_GetOpaque(JS_MKPTR(JS_TAG_OBJECT, mem->user), JS_CLASS_WASM_MEMORY);
+    js_wasm_memory_refresh(opaque, jm);
+}
+
+static JSValue js_wasm_memory_wrap(JSContext *ctx, JSValueConst new_target,
+                                   WasmMemory *mem)
+{
+    JSWasmMemory *jm;
+    JSValue obj;
+
+    if (mem->user)
+        return js_dup(JS_MKPTR(JS_TAG_OBJECT, mem->user));
+    obj = js_create_from_ctor(ctx, new_target, JS_CLASS_WASM_MEMORY);
+    if (JS_IsException(obj))
+        return obj;
+    jm = js_malloc(ctx, sizeof(*jm));
+    if (!jm) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
+    jm->mem = mem;
+    jm->buffer = JS_UNDEFINED;
+    mem->ref_count++;
+    mem->user = JS_VALUE_GET_OBJ(obj);
+    JS_SetOpaqueInternal(obj, jm);
+    return obj;
+}
+
+static JSValue js_wasm_table_wrap(JSContext *ctx, JSValueConst new_target,
+                                  WasmTable *tab)
+{
+    JSValue obj;
+
+    if (tab->user)
+        return js_dup(JS_MKPTR(JS_TAG_OBJECT, tab->user));
+    obj = js_create_from_ctor(ctx, new_target, JS_CLASS_WASM_TABLE);
+    if (JS_IsException(obj))
+        return obj;
+    tab->ref_count++;
+    tab->user = JS_VALUE_GET_OBJ(obj);
+    JS_SetOpaqueInternal(obj, tab);
+    return obj;
+}
+
+static JSValue js_wasm_global_wrap(JSContext *ctx, JSValueConst new_target,
+                                   WasmGlobal *g)
+{
+    JSValue obj;
+
+    if (g->user)
+        return js_dup(JS_MKPTR(JS_TAG_OBJECT, g->user));
+    obj = js_create_from_ctor(ctx, new_target, JS_CLASS_WASM_GLOBAL);
+    if (JS_IsException(obj))
+        return obj;
+    g->ref_count++;
+    g->user = JS_VALUE_GET_OBJ(obj);
+    JS_SetOpaqueInternal(obj, g);
+    return obj;
+}
+
+static JSValue js_wasm_extern_value(JSContext *ctx, const WasmExtern *e)
+{
+    switch (e->kind) {
+    case WASM_EXTERN_FUNC:
+        return js_wasm_func_value(ctx, e->u.func);
+    case WASM_EXTERN_TABLE:
+        return js_wasm_table_wrap(ctx, JS_UNDEFINED, e->u.table);
+    case WASM_EXTERN_MEMORY:
+        return js_wasm_memory_wrap(ctx, JS_UNDEFINED, e->u.memory);
+    default:
+        return js_wasm_global_wrap(ctx, JS_UNDEFINED, e->u.global);
+    }
+}
+
+static void js_wasm_module_finalizer(JSRuntime *rt, JSValueConst val)
+{
+    wasm_module_unref(JS_GetOpaque(val, JS_CLASS_WASM_MODULE));
+}
+
+static void js_wasm_func_finalizer(JSRuntime *rt, JSValueConst val)
+{
+    JSWasmFunc *wf;
+
+    wf = JS_GetOpaque(val, JS_CLASS_WASM_FUNCTION);
+    if (!wf)
+        return;
+    JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_OBJECT, wf->owner));
+    js_free_rt(rt, wf);
+}
+
+static void js_wasm_func_mark(JSRuntime *rt, JSValueConst val,
+                              JS_MarkFunc *mark_func)
+{
+    JSWasmFunc *wf;
+
+    wf = JS_GetOpaque(val, JS_CLASS_WASM_FUNCTION);
+    if (wf)
+        JS_MarkValue(rt, JS_MKPTR(JS_TAG_OBJECT, wf->owner), mark_func);
+}
+
+static void js_wasm_instance_finalizer(JSRuntime *rt, JSValueConst val)
+{
+    JSWasmInstance *o;
+    uint32_t i;
+
+    o = JS_GetOpaque(val, JS_CLASS_WASM_INSTANCE);
+    if (!o)
+        return;
+    JS_FreeValueRT(rt, o->module);
+    JS_FreeValueRT(rt, o->exports);
+    for (i = 0; i < o->nimports; i++)
+        JS_FreeValueRT(rt, o->imports[i]);
+    for (i = 0; i < o->nfuncs; i++)
+        JS_FreeValueRT(rt, o->funcs[i]);
+    for (i = 0; i < o->nrefs; i++)
+        JS_FreeValueRT(rt, o->refs[i]);
+    js_free_rt(rt, o->refs);
+    js_free_rt(rt, o->imports);
+    js_free_rt(rt, o->funcs);
+    o->next = rt->wasm_zombies;
+    rt->wasm_zombies = o;
+    // Cycle removal finalizes objects in no particular order. A table
+    // that it gets to later can have funcrefs to this instance's
+    // functions, and gives up its references to |o->obj| through them.
+    if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES) {
+        if (o->inst)
+            wasm_instance_clear(o->inst);
+    } else {
+        js_wasm_free_zombies(rt);
+    }
+}
+
+static void js_wasm_free_zombies(JSRuntime *rt)
+{
+    JSWasmInstance *o;
+
+    while (rt->wasm_zombies) {
+        o = rt->wasm_zombies;
+        rt->wasm_zombies = o->next;
+        wasm_instance_free(o->inst);
+        js_free_rt(rt, o->hosts);
+        js_free_rt(rt, o);
+    }
+}
+
+static void js_wasm_instance_mark(JSRuntime *rt, JSValueConst val,
+                                  JS_MarkFunc *mark_func)
+{
+    JSWasmInstance *o;
+    uint32_t i;
+
+    o = JS_GetOpaque(val, JS_CLASS_WASM_INSTANCE);
+    if (!o)
+        return;
+    JS_MarkValue(rt, o->module, mark_func);
+    JS_MarkValue(rt, o->exports, mark_func);
+    for (i = 0; i < o->nimports; i++)
+        JS_MarkValue(rt, o->imports[i], mark_func);
+    for (i = 0; i < o->nfuncs; i++)
+        JS_MarkValue(rt, o->funcs[i], mark_func);
+    for (i = 0; i < o->nrefs; i++)
+        JS_MarkValue(rt, o->refs[i], mark_func);
+}
+
+static void js_wasm_memory_finalizer(JSRuntime *rt, JSValueConst val)
+{
+    JSWasmMemory *jm;
+
+    jm = JS_GetOpaque(val, JS_CLASS_WASM_MEMORY);
+    if (!jm)
+        return;
+    jm->mem->user = NULL;
+    JS_FreeValueRT(rt, jm->buffer);
+    wasm_memory_unref(jm->mem);
+    js_free_rt(rt, jm);
+}
+
+static void js_wasm_memory_mark(JSRuntime *rt, JSValueConst val,
+                                JS_MarkFunc *mark_func)
+{
+    JSWasmMemory *jm;
+
+    jm = JS_GetOpaque(val, JS_CLASS_WASM_MEMORY);
+    if (jm)
+        JS_MarkValue(rt, jm->buffer, mark_func);
+}
+
+static void js_wasm_table_finalizer(JSRuntime *rt, JSValueConst val)
+{
+    WasmTable *tab;
+
+    tab = JS_GetOpaque(val, JS_CLASS_WASM_TABLE);
+    if (!tab)
+        return;
+    tab->user = NULL;
+    wasm_table_unref(tab);
+}
+
+static void js_wasm_table_mark(JSRuntime *rt, JSValueConst val,
+                               JS_MarkFunc *mark_func)
+{
+    WasmTable *tab;
+    uint32_t i;
+
+    tab = JS_GetOpaque(val, JS_CLASS_WASM_TABLE);
+    if (!tab)
+        return;
+    for (i = 0; i < tab->size; i++)
+        js_wasm_mark_ref(rt, tab->type, tab->elems[i], mark_func);
+}
+
+static void js_wasm_global_finalizer(JSRuntime *rt, JSValueConst val)
+{
+    WasmGlobal *g;
+
+    g = JS_GetOpaque(val, JS_CLASS_WASM_GLOBAL);
+    if (!g)
+        return;
+    g->user = NULL;
+    wasm_global_unref(g);
+}
+
+static void js_wasm_global_mark(JSRuntime *rt, JSValueConst val,
+                                JS_MarkFunc *mark_func)
+{
+    WasmGlobal *g;
+
+    g = JS_GetOpaque(val, JS_CLASS_WASM_GLOBAL);
+    if (g && wasm_is_reftype(g->type))
+        js_wasm_mark_ref(rt, g->type, g->value.ref, mark_func);
+}
+
+static JSValue js_wasm_module_new(JSContext *ctx, JSValueConst new_target,
+                                  JSValueConst bytes)
+{
+    char errmsg[WASM_ERRMSG_SIZE];
+    const uint8_t *buf;
+    WasmModule *m;
+    JSValue obj;
+    size_t len;
+    int ret;
+
+    obj = js_create_from_ctor(ctx, new_target, JS_CLASS_WASM_MODULE);
+    if (JS_IsException(obj))
+        return obj;
+    // no JS code must run from here on, it can resize or detach |bytes|
+    if (js_wasm_get_bytes(ctx, bytes, &buf, &len))
+        goto fail;
+    ret = wasm_module_new(&m, buf, len, &errmsg, ctx->rt);
+    if (ret != WASM_OK) {
+        js_wasm_throw_status(ctx, ret, errmsg);
+        goto fail;
+    }
+    JS_SetOpaqueInternal(obj, m);
+    return obj;
+ fail:
+    JS_FreeValue(ctx, obj);
+    return JS_EXCEPTION;
+}
+
+static JSValue js_wasm_module_constructor(JSContext *ctx,
+                                          JSValueConst new_target,
+                                          int argc, JSValueConst *argv)
+{
+    return js_wasm_module_new(ctx, new_target, argv[0]);
+}
+
+static JSValue js_wasm_kind_string(JSContext *ctx, uint8_t kind)
+{
+    static const uint16_t atoms[] = {
+        [WASM_EXTERN_FUNC] = JS_ATOM_function,
+        [WASM_EXTERN_TABLE] = JS_ATOM_table,
+        [WASM_EXTERN_MEMORY] = JS_ATOM_memory,
+        [WASM_EXTERN_GLOBAL] = JS_ATOM_global,
+    };
+    return JS_AtomToString(ctx, atoms[kind]);
+}
+
+// Module.imports() and Module.exports()
+static JSValue js_wasm_module_describe(JSContext *ctx, JSValueConst this_val,
+                                       int argc, JSValueConst *argv,
+                                       int magic)
+{
+    WasmExternDesc d;
+    JSValue arr, obj;
+    WasmModule *m;
+    uint32_t i, n;
+
+    m = JS_GetOpaque2(ctx, argv[0], JS_CLASS_WASM_MODULE);
+    if (!m)
+        return JS_EXCEPTION;
+    arr = JS_NewArray(ctx);
+    if (JS_IsException(arr))
+        return arr;
+    n = magic ? wasm_module_import_count(m) : wasm_module_export_count(m);
+    for (i = 0; i < n; i++) {
+        if (magic) {
+            wasm_module_import(m, i, &d);
+        } else {
+            wasm_module_export(m, i, &d);
+        }
+        obj = JS_NewObject(ctx);
+        if (JS_IsException(obj))
+            goto fail;
+        if (JS_DefinePropertyValueUint32(ctx, arr, i, obj, JS_PROP_C_W_E) < 0)
+            goto fail;
+        if (magic &&
+            JS_DefinePropertyValue(ctx, obj, JS_ATOM_module,
+                                   JS_NewStringLen(ctx, d.module, d.module_len),
+                                   JS_PROP_C_W_E) < 0) {
+            goto fail;
+        }
+        if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_name,
+                                   JS_NewStringLen(ctx, d.name, d.name_len),
+                                   JS_PROP_C_W_E) < 0) {
+            goto fail;
+        }
+        if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_kind,
+                                   js_wasm_kind_string(ctx, d.kind),
+                                   JS_PROP_C_W_E) < 0) {
+            goto fail;
+        }
+    }
+    return arr;
+ fail:
+    JS_FreeValue(ctx, arr);
+    return JS_EXCEPTION;
+}
+
+static JSValue js_wasm_module_custom_sections(JSContext *ctx,
+                                              JSValueConst this_val,
+                                              int argc, JSValueConst *argv)
+{
+    WasmCustomSection cs;
+    JSValue arr, buf;
+    const char *name;
+    WasmModule *m;
+    uint32_t pos, i;
+    size_t len;
+
+    m = JS_GetOpaque2(ctx, argv[0], JS_CLASS_WASM_MODULE);
+    if (!m)
+        return JS_EXCEPTION;
+    if (JS_IsUndefined(argv[1]))
+        return JS_ThrowTypeError(ctx, "section name required");
+    name = JS_ToCStringLen(ctx, &len, argv[1]);
+    if (!name)
+        return JS_EXCEPTION;
+    arr = JS_NewArray(ctx);
+    pos = 0;
+    i = 0;
+    while (!JS_IsException(arr) && wasm_module_custom_section(m, &pos, &cs)) {
+        if (cs.name_len != len || memcmp(cs.name, name, len))
+            continue;
+        buf = JS_NewArrayBufferCopy(ctx, cs.data, cs.len);
+        if (JS_IsException(buf) ||
+            JS_DefinePropertyValueUint32(ctx, arr, i++, buf,
+                                         JS_PROP_C_W_E) < 0) {
+            JS_FreeValue(ctx, arr);
+            arr = JS_EXCEPTION;
+        }
+    }
+    JS_FreeCString(ctx, name);
+    return arr;
+}
+
+static void js_wasm_link_error(JSContext *ctx, const WasmExternDesc *d,
+                               const char *what)
+{
+    char msg[256], module[64], name[64];
+
+    wasm_escape_name(module, sizeof(module), d->module, d->module_len);
+    wasm_escape_name(name, sizeof(name), d->name, d->name_len);
+    snprintf(msg, sizeof(msg), "import '%s.%s' %s", module, name, what);
+    js_wasm_throw(ctx, JS_WASM_LINK_ERROR, msg);
+}
+
+static int js_wasm_import_global(JSContext *ctx, WasmExtern *e,
+                                 const WasmExternDesc *d, JSValueConst val,
+                                 WasmGlobal **pg)
+{
+    WasmValue v;
+    bool big;
+    int tag;
+
+    e->u.global = JS_GetOpaque(val, JS_CLASS_WASM_GLOBAL);
+    if (e->u.global)
+        return 0;
+    if (d->mut) {
+        js_wasm_link_error(ctx, d, "must be a WebAssembly.Global");
+        return -1;
+    }
+    if (d->type == WASM_TYPE_FUNCREF) {
+        if (!JS_IsNull(val) && !js_wasm_get_func(val)) {
+            js_wasm_link_error(ctx, d, "must be null, an exported "
+                               "WebAssembly function or WebAssembly.Global");
+            return -1;
+        }
+    } else if (d->type != WASM_TYPE_EXTERNREF) { // any value is an externref
+        tag = JS_VALUE_GET_NORM_TAG(val);
+        big = tag == JS_TAG_SHORT_BIG_INT || tag == JS_TAG_BIG_INT;
+        if (!big && tag != JS_TAG_INT && tag != JS_TAG_FLOAT64) {
+            js_wasm_link_error(ctx, d, "must be a number, bigint or "
+                               "WebAssembly.Global");
+            return -1;
+        }
+        if (big != (d->type == WASM_TYPE_I64)) {
+            js_wasm_link_error(ctx, d, "has the wrong type");
+            return -1;
+        }
+    }
+    if (js_wasm_to_value(ctx, &v, d->type, val))
+        return -1;
+    *pg = wasm_global_new(d->type, false, v, ctx->rt);
+    if (!*pg) {
+        JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
+    e->u.global = *pg;
+    return 0;
+}
+
+// The GC finds refs through these objects.
+static int js_wasm_instance_wrap_refs(JSContext *ctx, JSWasmInstance *o)
+{
+    uint32_t i, n, nt, ng;
+    WasmGlobal *g;
+    JSValue val;
+
+    nt = wasm_instance_table_count(o->inst);
+    ng = wasm_instance_global_count(o->inst);
+    n = 0;
+    for (i = 0; i < ng; i++) {
+        g = wasm_instance_global(o->inst, i);
+        n += wasm_is_reftype(g->type);
+    }
+    if (nt + n == 0)
+        return 0;
+    o->refs = js_malloc(ctx, (nt + n) * sizeof(*o->refs));
+    if (!o->refs)
+        return -1;
+    for (i = 0; i < nt + ng; i++) {
+        if (i < nt) {
+            val = js_wasm_table_wrap(ctx, JS_UNDEFINED,
+                                     wasm_instance_table(o->inst, i));
+        } else {
+            g = wasm_instance_global(o->inst, i - nt);
+            if (!wasm_is_reftype(g->type))
+                continue;
+            val = js_wasm_global_wrap(ctx, JS_UNDEFINED, g);
+        }
+        if (JS_IsException(val))
+            return -1;
+        o->refs[o->nrefs++] = val;
+    }
+    return 0;
+}
+
+static JSValue js_wasm_instance_new(JSContext *ctx, JSValueConst new_target,
+                                    JSValueConst module, JSValueConst imports)
+{
+    char errmsg[WASM_ERRMSG_SIZE], name[64];
+    WasmGlobal **globals;
+    WasmExternDesc d;
+    JSWasmInstance *o;
+    JSValue obj, ns, val;
+    JSWasmMemory *jm;
+    WasmExtern *e, ext;
+    WasmModule *m;
+    WasmFunction *f;
+    uint32_t i, n, nfuncs, func_idx;
+    JSAtom atom;
+    int ret;
+
+    m = JS_GetOpaque2(ctx, module, JS_CLASS_WASM_MODULE);
+    if (!m)
+        return JS_EXCEPTION;
+    n = wasm_module_import_count(m);
+    if (!JS_IsUndefined(imports) && !JS_IsObject(imports))
+        return JS_ThrowTypeError(ctx, "imports must be an object");
+    if (n > 0 && !JS_IsObject(imports))
+        return JS_ThrowTypeError(ctx, "imports object required");
+    obj = js_create_from_ctor(ctx, new_target, JS_CLASS_WASM_INSTANCE);
+    if (JS_IsException(obj))
+        return obj;
+    o = js_mallocz(ctx, sizeof(*o));
+    if (!o) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
+    o->obj = JS_VALUE_GET_OBJ(obj);
+    o->module = js_dup(module);
+    o->exports = JS_UNDEFINED;
+    JS_SetOpaqueInternal(obj, o);
+    js_wasm_enter(ctx->rt);
+    nfuncs = wasm_module_func_count(m);
+    o->funcs = js_malloc(ctx, max_int(nfuncs, 1) * sizeof(*o->funcs));
+    o->imports = js_malloc(ctx, max_int(n, 1) * sizeof(*o->imports));
+    o->hosts = js_mallocz(ctx, max_int(n, 1) * sizeof(*o->hosts));
+    e = js_mallocz(ctx, max_int(n, 1) * sizeof(*e));
+    globals = js_mallocz(ctx, max_int(n, 1) * sizeof(*globals));
+    if (!o->funcs || !o->imports || !o->hosts || !e || !globals)
+        goto fail;
+    for (i = 0; i < nfuncs; i++)
+        o->funcs[i] = JS_UNDEFINED;
+    o->nfuncs = nfuncs;
+    func_idx = 0;
+    for (i = 0; i < n; i++) {
+        wasm_module_import(m, i, &d);
+        atom = js_wasm_atom(ctx, d.module, d.module_len);
+        if (atom == JS_ATOM_NULL)
+            goto fail;
+        ns = JS_GetProperty(ctx, imports, atom);
+        JS_FreeAtom(ctx, atom);
+        if (JS_IsException(ns))
+            goto fail;
+        if (!JS_IsObject(ns)) {
+            JS_FreeValue(ctx, ns);
+            wasm_escape_name(name, sizeof(name), d.module, d.module_len);
+            JS_ThrowTypeError(ctx, "import module '%s' is not an object",
+                              name);
+            goto fail;
+        }
+        atom = js_wasm_atom(ctx, d.name, d.name_len);
+        if (atom == JS_ATOM_NULL) {
+            JS_FreeValue(ctx, ns);
+            goto fail;
+        }
+        val = JS_GetProperty(ctx, ns, atom);
+        JS_FreeAtom(ctx, atom);
+        JS_FreeValue(ctx, ns);
+        if (JS_IsException(val))
+            goto fail;
+        o->imports[o->nimports++] = val;
+        e[i].kind = d.kind;
+        switch (d.kind) {
+        case WASM_EXTERN_FUNC:
+            if (!JS_IsFunction(ctx, val)) {
+                js_wasm_link_error(ctx, &d, "must be a function");
+                goto fail;
+            }
+            f = js_wasm_get_func(val);
+            if (!f) {
+                f = &o->hosts[i];
+                f->user = o;
+                f->types = d.types;
+                f->index = func_idx;
+                f->nparams = d.nparams;
+                f->nresults = d.nresults;
+            }
+            e[i].u.func = f;
+            func_idx++;
+            break;
+        case WASM_EXTERN_TABLE:
+            e[i].u.table = JS_GetOpaque(val, JS_CLASS_WASM_TABLE);
+            if (!e[i].u.table) {
+                js_wasm_link_error(ctx, &d, "must be a WebAssembly.Table");
+                goto fail;
+            }
+            break;
+        case WASM_EXTERN_MEMORY:
+            jm = JS_GetOpaque(val, JS_CLASS_WASM_MEMORY);
+            if (!jm) {
+                js_wasm_link_error(ctx, &d, "must be a WebAssembly.Memory");
+                goto fail;
+            }
+            e[i].u.memory = jm->mem;
+            break;
+        default:
+            if (js_wasm_import_global(ctx, &e[i], &d, val, &globals[i]))
+                goto fail;
+            break;
+        }
+    }
+    ret = wasm_instance_new(&o->inst, m, e, o, &errmsg);
+    if (ret != WASM_OK) {
+        js_wasm_throw_status(ctx, ret, errmsg);
+        goto fail;
+    }
+    if (js_wasm_instance_wrap_refs(ctx, o))
+        goto fail;
+    o->exports = JS_NewObjectProto(ctx, JS_NULL);
+    if (JS_IsException(o->exports))
+        goto fail;
+    n = wasm_module_export_count(m);
+    for (i = 0; i < n; i++) {
+        wasm_module_export(m, i, &d);
+        wasm_instance_export(o->inst, i, &ext);
+        val = js_wasm_extern_value(ctx, &ext);
+        if (JS_IsException(val))
+            goto fail;
+        atom = js_wasm_atom(ctx, d.name, d.name_len);
+        if (atom == JS_ATOM_NULL) {
+            JS_FreeValue(ctx, val);
+            goto fail;
+        }
+        ret = JS_DefinePropertyValue(ctx, o->exports, atom, val,
+                                     JS_PROP_ENUMERABLE);
+        JS_FreeAtom(ctx, atom);
+        if (ret < 0)
+            goto fail;
+    }
+    if (JS_PreventExtensions(ctx, o->exports) < 0)
+        goto fail;
+    ret = wasm_instance_start(o->inst, &ctx->rt->wasm_stack, &errmsg, ctx);
+    if (ret != WASM_OK) {
+        js_wasm_throw_status(ctx, ret, errmsg);
+        goto fail;
+    }
+    goto done;
+ fail:
+    JS_FreeValue(ctx, obj);
+    obj = JS_EXCEPTION;
+ done:
+    if (globals) {
+        for (i = 0; i < wasm_module_import_count(m); i++)
+            wasm_global_unref(globals[i]);
+    }
+    js_free(ctx, globals);
+    js_free(ctx, e);
+    js_wasm_leave(ctx->rt);
+    return obj;
+}
+
+static JSValue js_wasm_instance_constructor(JSContext *ctx,
+                                            JSValueConst new_target,
+                                            int argc, JSValueConst *argv)
+{
+    return js_wasm_instance_new(ctx, new_target, argv[0],
+                                argc > 1 ? argv[1] : JS_UNDEFINED);
+}
+
+static JSValue js_wasm_instance_get_exports(JSContext *ctx,
+                                            JSValueConst this_val)
+{
+    JSWasmInstance *o;
+
+    o = JS_GetOpaque2(ctx, this_val, JS_CLASS_WASM_INSTANCE);
+    if (!o)
+        return JS_EXCEPTION;
+    return js_dup(o->exports);
+}
+
+static int js_wasm_get_limits(JSContext *ctx, JSValueConst desc,
+                              uint32_t *pmin, uint64_t *pmax,
+                              uint32_t limit, uint32_t max_limit)
+{
+    uint32_t max;
+    JSValue val;
+    int ret;
+
+    val = JS_GetProperty(ctx, desc, JS_ATOM_initial);
+    if (JS_IsException(val))
+        return -1;
+    if (JS_IsUndefined(val)) {
+        JS_ThrowTypeError(ctx, "initial size required");
+        return -1;
+    }
+    ret = js_wasm_to_u32(ctx, pmin, val);
+    JS_FreeValue(ctx, val);
+    if (ret)
+        return -1;
+    val = JS_GetProperty(ctx, desc, JS_ATOM_maximum);
+    if (JS_IsException(val))
+        return -1;
+    ret = 0;
+    max = 0;
+    *pmax = UINT64_MAX;
+    if (!JS_IsUndefined(val)) {
+        ret = js_wasm_to_u32(ctx, &max, val);
+        *pmax = max;
+    }
+    JS_FreeValue(ctx, val);
+    if (ret)
+        return -1;
+    if (*pmin > limit || (*pmax != UINT64_MAX && *pmax > max_limit)) {
+        JS_ThrowRangeError(ctx, "size out of range");
+        return -1;
+    }
+    if (*pmin > *pmax) {
+        JS_ThrowRangeError(ctx, "initial size exceeds maximum");
+        return -1;
+    }
+    return 0;
+}
+
+static JSValue js_wasm_memory_constructor(JSContext *ctx,
+                                          JSValueConst new_target,
+                                          int argc, JSValueConst *argv)
+{
+    WasmMemory *mem;
+    uint64_t max;
+    uint32_t min;
+    JSValue obj;
+
+    if (!JS_IsObject(argv[0]))
+        return JS_ThrowTypeError(ctx, "memory descriptor must be an object");
+    if (js_wasm_get_limits(ctx, argv[0], &min, &max, WASM_MAX_PAGES,
+                           WASM_MAX_PAGES)) {
+        return JS_EXCEPTION;
+    }
+    mem = wasm_memory_new(min, max, ctx->rt);
+    if (!mem)
+        return JS_ThrowRangeError(ctx, "could not allocate memory");
+    obj = js_wasm_memory_wrap(ctx, new_target, mem);
+    wasm_memory_unref(mem);
+    return obj;
+}
+
+static JSValue js_wasm_memory_get_buffer(JSContext *ctx, JSValueConst this_val)
+{
+    JSArrayBuffer *abuf;
+    JSWasmMemory *jm;
+    WasmMemory *mem;
+    JSValue buf;
+
+    jm = JS_GetOpaque2(ctx, this_val, JS_CLASS_WASM_MEMORY);
+    if (!jm)
+        return JS_EXCEPTION;
+    if (JS_IsUndefined(jm->buffer)) {
+        mem = jm->mem;
+        mem->ref_count++;
+        buf = JS_NewArrayBuffer(ctx,
+                                mem->data ? mem->data : js_wasm_empty_memory,
+                                mem->size, 0, js_wasm_buffer_realloc, mem,
+                                false);
+        if (JS_IsException(buf)) {
+            mem->ref_count--; // the Memory object still has a reference
+            return buf;
+        }
+        abuf = JS_VALUE_GET_OBJ(buf)->u.array_buffer;
+        abuf->wasm_memory = true;
+        jm->buffer = buf;
+    }
+    return js_dup(jm->buffer);
+}
+
+static JSValue js_wasm_memory_grow(JSContext *ctx, JSValueConst this_val,
+                                   int argc, JSValueConst *argv)
+{
+    JSWasmMemory *jm;
+    uint32_t delta;
+    int64_t r;
+
+    jm = JS_GetOpaque2(ctx, this_val, JS_CLASS_WASM_MEMORY);
+    if (!jm)
+        return JS_EXCEPTION;
+    if (js_wasm_to_u32(ctx, &delta, argv[0]))
+        return JS_EXCEPTION;
+    r = wasm_memory_grow(jm->mem, delta);
+    if (r < 0)
+        return JS_ThrowRangeError(ctx, "could not grow memory");
+    js_wasm_memory_refresh(ctx, jm);
+    return js_uint32(r);
+}
+
+// A missing value is the default: null for funcref, undefined for
+// externref. Must run between js_wasm_enter() and js_wasm_leave().
+static int js_wasm_to_ref(JSContext *ctx, void **pref, uint8_t type,
+                          int argc, JSValueConst *argv, int i)
+{
+    WasmValue v;
+
+    *pref = NULL;
+    if (i >= argc || JS_IsUndefined(argv[i])) {
+        if (type == WASM_TYPE_FUNCREF)
+            return 0;
+        if (js_wasm_to_value(ctx, &v, type, JS_UNDEFINED))
+            return -1;
+    } else if (js_wasm_to_value(ctx, &v, type, argv[i])) {
+        return -1;
+    }
+    *pref = v.ref;
+    return 0;
+}
+
+static JSValue js_wasm_table_constructor(JSContext *ctx,
+                                         JSValueConst new_target,
+                                         int argc, JSValueConst *argv)
+{
+    JSValue obj, val;
+    WasmTable *tab;
+    uint32_t min, i;
+    uint64_t max;
+    void *init;
+    int type;
+
+    if (!JS_IsObject(argv[0]))
+        return JS_ThrowTypeError(ctx, "table descriptor must be an object");
+    val = JS_GetProperty(ctx, argv[0], JS_ATOM_element);
+    if (JS_IsException(val))
+        return val;
+    type = js_wasm_type_from_string(ctx, val);
+    JS_FreeValue(ctx, val);
+    if (type < 0)
+        return JS_EXCEPTION;
+    if (!wasm_is_reftype(type))
+        return JS_ThrowTypeError(ctx, "invalid table element type");
+    // like in a module, only the initial size has a limit
+    if (js_wasm_get_limits(ctx, argv[0], &min, &max, WASM_MAX_TABLE_SIZE,
+                           UINT32_MAX)) {
+        return JS_EXCEPTION;
+    }
+    obj = JS_EXCEPTION;
+    js_wasm_enter(ctx->rt);
+    if (js_wasm_to_ref(ctx, &init, type, argc, argv, 1))
+        goto done;
+    tab = wasm_table_new(type, min, max, ctx->rt);
+    if (!tab) {
+        JS_ThrowRangeError(ctx, "could not allocate table");
+        goto done;
+    }
+    for (i = 0; init && i < min; i++)
+        wasm_table_set(tab, i, init);
+    obj = js_wasm_table_wrap(ctx, new_target, tab);
+    wasm_table_unref(tab);
+ done:
+    js_wasm_leave(ctx->rt);
+    return obj;
+}
+
+static JSValue js_wasm_table_get_length(JSContext *ctx, JSValueConst this_val)
+{
+    WasmTable *tab;
+
+    tab = JS_GetOpaque2(ctx, this_val, JS_CLASS_WASM_TABLE);
+    if (!tab)
+        return JS_EXCEPTION;
+    return js_uint32(tab->size);
+}
+
+static JSValue js_wasm_table_get(JSContext *ctx, JSValueConst this_val,
+                                 int argc, JSValueConst *argv)
+{
+    WasmTable *tab;
+    WasmValue v;
+    uint32_t i;
+
+    tab = JS_GetOpaque2(ctx, this_val, JS_CLASS_WASM_TABLE);
+    if (!tab)
+        return JS_EXCEPTION;
+    if (js_wasm_to_u32(ctx, &i, argv[0]))
+        return JS_EXCEPTION;
+    if (i >= tab->size)
+        return JS_ThrowRangeError(ctx, "table index out of range");
+    v.ref = tab->elems[i];
+    return js_wasm_from_value(ctx, v, tab->type);
+}
+
+static JSValue js_wasm_table_set(JSContext *ctx, JSValueConst this_val,
+                                 int argc, JSValueConst *argv)
+{
+    WasmTable *tab;
+    JSValue ret;
+    uint32_t i;
+    void *ref;
+
+    tab = JS_GetOpaque2(ctx, this_val, JS_CLASS_WASM_TABLE);
+    if (!tab)
+        return JS_EXCEPTION;
+    if (js_wasm_to_u32(ctx, &i, argv[0]))
+        return JS_EXCEPTION;
+    if (i >= tab->size)
+        return JS_ThrowRangeError(ctx, "table index out of range");
+    ret = JS_EXCEPTION;
+    js_wasm_enter(ctx->rt);
+    if (!js_wasm_to_ref(ctx, &ref, tab->type, argc, argv, 1)) {
+        wasm_table_set(tab, i, ref);
+        ret = JS_UNDEFINED;
+    }
+    js_wasm_leave(ctx->rt);
+    return ret;
+}
+
+static JSValue js_wasm_table_grow(JSContext *ctx, JSValueConst this_val,
+                                  int argc, JSValueConst *argv)
+{
+    WasmTable *tab;
+    uint32_t delta;
+    JSValue ret;
+    void *ref;
+    int64_t r;
+
+    tab = JS_GetOpaque2(ctx, this_val, JS_CLASS_WASM_TABLE);
+    if (!tab)
+        return JS_EXCEPTION;
+    if (js_wasm_to_u32(ctx, &delta, argv[0]))
+        return JS_EXCEPTION;
+    ret = JS_EXCEPTION;
+    js_wasm_enter(ctx->rt);
+    if (!js_wasm_to_ref(ctx, &ref, tab->type, argc, argv, 1)) {
+        r = wasm_table_grow(tab, delta, ref);
+        if (r < 0) {
+            JS_ThrowRangeError(ctx, "could not grow table");
+        } else {
+            ret = js_uint32(r);
+        }
+    }
+    js_wasm_leave(ctx->rt);
+    return ret;
+}
+
+static JSValue js_wasm_global_constructor(JSContext *ctx,
+                                          JSValueConst new_target,
+                                          int argc, JSValueConst *argv)
+{
+    WasmGlobal *g;
+    JSValue obj, val;
+    WasmValue v;
+    int mut, type;
+
+    if (!JS_IsObject(argv[0]))
+        return JS_ThrowTypeError(ctx, "global descriptor must be an object");
+    val = JS_GetProperty(ctx, argv[0], JS_ATOM_mutable);
+    if (JS_IsException(val))
+        return val;
+    mut = JS_ToBoolFree(ctx, val);
+    val = JS_GetProperty(ctx, argv[0], JS_ATOM_value);
+    if (JS_IsException(val))
+        return val;
+    type = js_wasm_type_from_string(ctx, val);
+    JS_FreeValue(ctx, val);
+    if (type < 0)
+        return JS_EXCEPTION;
+    obj = JS_EXCEPTION;
+    js_wasm_enter(ctx->rt);
+    v.i64 = 0;
+    if (wasm_is_reftype(type)) {
+        if (js_wasm_to_ref(ctx, &v.ref, type, argc, argv, 1))
+            goto done;
+    } else if (argc > 1 && !JS_IsUndefined(argv[1])) {
+        if (js_wasm_to_value(ctx, &v, type, argv[1]))
+            goto done;
+    }
+    g = wasm_global_new(type, mut, v, ctx->rt);
+    if (!g) {
+        JS_ThrowOutOfMemory(ctx);
+        goto done;
+    }
+    obj = js_wasm_global_wrap(ctx, new_target, g);
+    wasm_global_unref(g);
+ done:
+    js_wasm_leave(ctx->rt);
+    return obj;
+}
+
+static JSValue js_wasm_global_get_value(JSContext *ctx, JSValueConst this_val,
+                                        int argc, JSValueConst *argv)
+{
+    WasmGlobal *g;
+
+    g = JS_GetOpaque2(ctx, this_val, JS_CLASS_WASM_GLOBAL);
+    if (!g)
+        return JS_EXCEPTION;
+    return js_wasm_from_value(ctx, g->value, g->type);
+}
+
+static JSValue js_wasm_global_get(JSContext *ctx, JSValueConst this_val)
+{
+    return js_wasm_global_get_value(ctx, this_val, 0, NULL);
+}
+
+static JSValue js_wasm_global_set(JSContext *ctx, JSValueConst this_val,
+                                  JSValueConst val)
+{
+    WasmGlobal *g;
+    WasmValue v;
+    JSValue ret;
+
+    g = JS_GetOpaque2(ctx, this_val, JS_CLASS_WASM_GLOBAL);
+    if (!g)
+        return JS_EXCEPTION;
+    if (!g->mut)
+        return JS_ThrowTypeError(ctx, "global is immutable");
+    js_wasm_enter(ctx->rt);
+    ret = JS_EXCEPTION;
+    if (!js_wasm_to_value(ctx, &v, g->type, val)) {
+        wasm_global_set(g, v);
+        ret = JS_UNDEFINED;
+    }
+    js_wasm_leave(ctx->rt);
+    return ret;
+}
+
+static JSValue js_wasm_validate(JSContext *ctx, JSValueConst this_val,
+                                int argc, JSValueConst *argv)
+{
+    char errmsg[WASM_ERRMSG_SIZE];
+    const uint8_t *buf;
+    WasmModule *m;
+    size_t len;
+    int ret;
+
+    if (js_wasm_get_bytes(ctx, argv[0], &buf, &len))
+        return JS_EXCEPTION;
+    ret = wasm_module_new(&m, buf, len, &errmsg, ctx->rt);
+    if (ret == WASM_ERR_OOM)
+        return JS_ThrowOutOfMemory(ctx);
+    wasm_module_unref(m);
+    return js_bool(ret == WASM_OK);
+}
+
+// Compiling and instantiating is synchronous, only the result is not.
+static JSValue js_wasm_settle(JSContext *ctx, JSValue val)
+{
+    JSValue funcs[2], promise, ret;
+    bool ok;
+
+    ok = !JS_IsException(val);
+    if (!ok) {
+        val = JS_GetException(ctx);
+        if (JS_IsUncatchableError(val))
+            return JS_Throw(ctx, val);
+    }
+    promise = JS_NewPromiseCapability(ctx, funcs);
+    if (JS_IsException(promise)) {
+        JS_FreeValue(ctx, val);
+        return promise;
+    }
+    ret = JS_Call(ctx, funcs[!ok], JS_UNDEFINED, 1, vc(&val));
+    JS_FreeValue(ctx, val);
+    JS_FreeValue(ctx, funcs[0]);
+    JS_FreeValue(ctx, funcs[1]);
+    if (JS_IsException(ret)) {
+        JS_FreeValue(ctx, promise);
+        return ret;
+    }
+    JS_FreeValue(ctx, ret);
+    return promise;
+}
+
+static JSValue js_wasm_compile(JSContext *ctx, JSValueConst this_val,
+                               int argc, JSValueConst *argv)
+{
+    return js_wasm_settle(ctx, js_wasm_module_new(ctx, JS_UNDEFINED, argv[0]));
+}
+
+static JSValue js_wasm_instantiate(JSContext *ctx, JSValueConst this_val,
+                                   int argc, JSValueConst *argv)
+{
+    JSValue module, instance, obj;
+    JSValueConst imports;
+
+    imports = argc > 1 ? argv[1] : JS_UNDEFINED;
+    if (JS_GetOpaque(argv[0], JS_CLASS_WASM_MODULE)) {
+        instance = js_wasm_instance_new(ctx, JS_UNDEFINED, argv[0], imports);
+        return js_wasm_settle(ctx, instance);
+    }
+    module = js_wasm_module_new(ctx, JS_UNDEFINED, argv[0]);
+    if (JS_IsException(module))
+        return js_wasm_settle(ctx, module);
+    instance = js_wasm_instance_new(ctx, JS_UNDEFINED, module, imports);
+    if (JS_IsException(instance)) {
+        JS_FreeValue(ctx, module);
+        return js_wasm_settle(ctx, instance);
+    }
+    obj = JS_NewObject(ctx);
+    if (!JS_IsException(obj)) {
+        JS_DefinePropertyValue(ctx, obj, JS_ATOM_module, module, JS_PROP_C_W_E);
+        JS_DefinePropertyValue(ctx, obj, JS_ATOM_instance, instance,
+                               JS_PROP_C_W_E);
+    } else {
+        JS_FreeValue(ctx, module);
+        JS_FreeValue(ctx, instance);
+    }
+    return js_wasm_settle(ctx, obj);
+}
+
+// JS_CLASS_WASM_MODULE and up, in that order
+static const JSClassShortDef js_wasm_class_def[] = {
+    { JS_ATOM_Module, js_wasm_module_finalizer, NULL },
+    { JS_ATOM_Instance, js_wasm_instance_finalizer, js_wasm_instance_mark },
+    { JS_ATOM_Memory, js_wasm_memory_finalizer, js_wasm_memory_mark },
+    { JS_ATOM_Table, js_wasm_table_finalizer, js_wasm_table_mark },
+    { JS_ATOM_Global, js_wasm_global_finalizer, js_wasm_global_mark },
+    { JS_ATOM_Function, js_wasm_func_finalizer, js_wasm_func_mark },
+};
+
+static const JSCFunctionListEntry js_wasm_module_funcs[] = {
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_exports], 1, js_wasm_module_describe, 0 ),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_imports], 1, js_wasm_module_describe, 1 ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_customSections], 2, js_wasm_module_custom_sections ),
+};
+
+static const JSCFunctionListEntry js_wasm_module_proto_funcs[] = {
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "WebAssembly.Module", JS_PROP_CONFIGURABLE ),
+};
+
+static const JSCFunctionListEntry js_wasm_instance_proto_funcs[] = {
+    JS_CGETSET_DEF(&builtin[JS_ATOM_exports], js_wasm_instance_get_exports, NULL ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "WebAssembly.Instance", JS_PROP_CONFIGURABLE ),
+};
+
+static const JSCFunctionListEntry js_wasm_memory_proto_funcs[] = {
+    JS_CFUNC_DEF(&builtin[JS_ATOM_grow], 1, js_wasm_memory_grow ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_buffer], js_wasm_memory_get_buffer, NULL ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "WebAssembly.Memory", JS_PROP_CONFIGURABLE ),
+};
+
+static const JSCFunctionListEntry js_wasm_table_proto_funcs[] = {
+    JS_CFUNC_DEF(&builtin[JS_ATOM_get], 1, js_wasm_table_get ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_set], 1, js_wasm_table_set ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_grow], 1, js_wasm_table_grow ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_length], js_wasm_table_get_length, NULL ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "WebAssembly.Table", JS_PROP_CONFIGURABLE ),
+};
+
+static const JSCFunctionListEntry js_wasm_global_proto_funcs[] = {
+    JS_CFUNC_DEF(&builtin[JS_ATOM_valueOf], 0, js_wasm_global_get_value ),
+    JS_CGETSET_DEF(&builtin[JS_ATOM_value], js_wasm_global_get, js_wasm_global_set ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "WebAssembly.Global", JS_PROP_CONFIGURABLE ),
+};
+
+static const JSCFunctionListEntry js_wasm_funcs[] = {
+    JS_CFUNC_DEF(&builtin[JS_ATOM_validate], 1, js_wasm_validate ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_compile], 1, js_wasm_compile ),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_instantiate], 1, js_wasm_instantiate ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "WebAssembly", JS_PROP_CONFIGURABLE ),
+};
+
+int JS_AddIntrinsicWebAssembly(JSContext *ctx)
+{
+    static const struct {
+        const char *name;
+        JSCFunction *func;
+        int length;
+        const JSCFunctionListEntry *ctor_funcs;
+        int nctor_funcs;
+        const JSCFunctionListEntry *proto_funcs;
+        int nproto_funcs;
+    } classes[] = {
+        { "Module", js_wasm_module_constructor, 1,
+          js_wasm_module_funcs, countof(js_wasm_module_funcs),
+          js_wasm_module_proto_funcs, countof(js_wasm_module_proto_funcs) },
+        { "Instance", js_wasm_instance_constructor, 1, NULL, 0,
+          js_wasm_instance_proto_funcs, countof(js_wasm_instance_proto_funcs) },
+        { "Memory", js_wasm_memory_constructor, 1, NULL, 0,
+          js_wasm_memory_proto_funcs, countof(js_wasm_memory_proto_funcs) },
+        { "Table", js_wasm_table_constructor, 1, NULL, 0,
+          js_wasm_table_proto_funcs, countof(js_wasm_table_proto_funcs) },
+        { "Global", js_wasm_global_constructor, 1, NULL, 0,
+          js_wasm_global_proto_funcs, countof(js_wasm_global_proto_funcs) },
+    };
+    static const struct {
+        JSAtom atom;
+        char name[16];
+    } error_classes[] = {
+        {JS_ATOM_CompileError,  "CompileError"},
+        {JS_ATOM_LinkError,     "LinkError"},
+        {JS_ATOM_RuntimeError,  "RuntimeError"},
+    };
+    JSRuntime *rt = ctx->rt;
+    JSValue name, ns, ctor, proto;
+    JSCFunctionType ft;
+    int i;
+
+    if (!JS_IsRegisteredClass(rt, JS_CLASS_WASM_MODULE)) {
+        if (init_class_range(rt, js_wasm_class_def, JS_CLASS_WASM_MODULE,
+                             countof(js_wasm_class_def))) {
+            return -1;
+        }
+        rt->class_array[JS_CLASS_WASM_FUNCTION].call = js_wasm_func_call;
+    }
+    ns = JS_NewObject(ctx);
+    if (JS_IsException(ns))
+        return -1;
+    if (JS_SetPropertyFunctionList(ctx, ns, js_wasm_funcs,
+                                   countof(js_wasm_funcs))) {
+        goto fail;
+    }
+    for (i = 0; i < countof(classes); i++) {
+        ctor = JS_NewCConstructor(ctx, JS_CLASS_WASM_MODULE + i,
+                                  classes[i].name, classes[i].func,
+                                  classes[i].length, JS_CFUNC_constructor, 0,
+                                  JS_UNDEFINED,
+                                  classes[i].ctor_funcs, classes[i].nctor_funcs,
+                                  classes[i].proto_funcs,
+                                  classes[i].nproto_funcs,
+                                  JS_NEW_CTOR_NO_GLOBAL);
+        if (JS_IsException(ctor))
+            goto fail;
+        if (JS_DefinePropertyValueStr(ctx, ns, classes[i].name, ctor,
+                                      JS_PROP_WRITABLE |
+                                      JS_PROP_CONFIGURABLE) < 0) {
+            goto fail;
+        }
+    }
+    for (i = 0; i < countof(error_classes); i++) {
+        proto = JS_NewObjectProto(ctx, ctx->class_proto[JS_CLASS_ERROR]);
+        if (JS_IsException(proto))
+            goto fail;
+        set_value(ctx, &ctx->wasm_error_proto[i], proto);
+        name = JS_AtomToString(ctx, error_classes[i].atom),
+        JS_DefinePropertyValue(ctx, proto, JS_ATOM_name, name,
+                               JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+        JS_DefinePropertyValue(ctx, proto, JS_ATOM_message,
+                               js_empty_string(rt),
+                               JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+        // like the native errors but without their own fallback prototype
+        ft.constructor_magic = js_error_constructor;
+        ctor = JS_NewCFunction3(ctx, ft.generic, error_classes[i].name, 1,
+                                JS_CFUNC_constructor_or_func_magic, -1,
+                                ctx->error_ctor, 0);
+        if (JS_IsException(ctor))
+            goto fail;
+        JS_SetConstructor(ctx, ctor, proto);
+        if (JS_DefinePropertyValue(ctx, ns, error_classes[i].atom, ctor,
+                                   JS_PROP_WRITABLE |
+                                   JS_PROP_CONFIGURABLE) < 0) {
+            goto fail;
+        }
+    }
+    if (JS_DefinePropertyValue(ctx, ctx->global_obj, JS_ATOM_WebAssembly, ns,
+                               JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0) {
+        return -1;
+    }
+    return 0;
+ fail:
+    JS_FreeValue(ctx, ns);
+    return -1;
+}
+#else
+int JS_AddIntrinsicWebAssembly(JSContext *ctx)
+{
+    JS_ThrowInternalError(ctx, "WebAssembly support is disabled");
+    return -1;
+}
+#endif // QJS_DISABLE_WASM
 
 bool JS_DetectModule(const char *input, size_t input_len)
 {
