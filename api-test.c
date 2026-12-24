@@ -3279,6 +3279,67 @@ static void regexp_class_strings_bytecode(void)
     }
 }
 
+static JSModuleDef *compile_unresolved_module(JSContext *ctx, const char *code,
+                                              const char *filename)
+{
+    JSValue obj = JS_Eval(ctx, code, strlen(code), filename,
+                          JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY |
+                          JS_EVAL_FLAG_NO_RESOLVE);
+    assert(JS_VALUE_GET_TAG(obj) == JS_TAG_MODULE);
+    JSModuleDef *m = JS_VALUE_GET_PTR(obj);
+    JS_FreeValue(ctx, obj);
+    return m;
+}
+
+// An embedder can compile a module without its dependencies, list them, load
+// them, then resolve and run it: the module loader is never called
+static void module_requests(void)
+{
+    static const char *const expected[] = { "./a.js", "../b.js", "c", "./d.js" };
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSModuleDef *m = compile_unresolved_module(ctx,
+        "import { a } from './a.js';\n"
+        "import '../b.js';\n"
+        "import './a.js';\n"
+        "export { c } from 'c';\n"
+        "export * from './d.js';\n"
+        "globalThis.result = a;\n",
+        "dir/main.js");
+    assert(JS_GetModuleRequestCount(m) == countof(expected));
+    for (int i = 0; i < JS_GetModuleRequestCount(m); i++) {
+        JSAtom atom = JS_GetModuleRequest(ctx, m, i);
+        const char *name = JS_AtomToCString(ctx, atom);
+        assert(name);
+        assert(!strcmp(name, expected[i]));
+        JS_FreeCString(ctx, name);
+        JS_FreeAtom(ctx, atom);
+    }
+    assert(JS_GetModuleRequest(ctx, m, -1) == JS_ATOM_NULL);
+    assert(JS_GetModuleRequest(ctx, m, countof(expected)) == JS_ATOM_NULL);
+
+    compile_unresolved_module(ctx, "export const a = 42;", "dir/a.js");
+    compile_unresolved_module(ctx, "", "b.js");
+    compile_unresolved_module(ctx, "export const c = 3;", "c");
+    compile_unresolved_module(ctx, "export const d = 4;", "dir/d.js");
+    JSValue obj = JS_DupValue(ctx, JS_MKPTR(JS_TAG_MODULE, m));
+    assert(JS_ResolveModule(ctx, obj) == 0);
+    JSValue promise = JS_EvalFunction(ctx, obj);
+    assert(!JS_IsException(promise));
+    JSContext *ctx1;
+    while (JS_ExecutePendingJob(rt, &ctx1) > 0) {
+    }
+    assert(JS_PromiseState(ctx, promise) == JS_PROMISE_FULFILLED);
+    JS_FreeValue(ctx, promise);
+    JSValue result = eval(ctx, "result");
+    int32_t value;
+    assert(JS_ToInt32(ctx, &value, result) == 0);
+    assert(value == 42);
+    JS_FreeValue(ctx, result);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
     cfunctions();
@@ -3291,6 +3352,7 @@ int main(void)
     module_pending_await();
     module_value_ownership();
     module_unhandled_rejection();
+    module_requests();
     dynamic_import_sync_ok();
     dynamic_import_sync_missing();
     dynamic_import_deferred();
