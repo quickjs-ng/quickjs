@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1240,6 +1241,69 @@ static void new_dom_exception(void)
     assert(JS_ToBool(ctx, ret) == true);
     JS_FreeValue(ctx, ret);
     JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+static void quota_exceeded_error(void)
+{
+    // not static, NAN is not a constant expression with some Windows SDKs
+    const struct {
+        double quota, requested;
+        const char *expected;
+    } tests[] = {
+        { -1, -1, "QuotaExceededError null null" },
+        { 10, -1, "QuotaExceededError 10 null" },
+        { -1, 0, "QuotaExceededError null 0" },
+        { 10, 10.5, "QuotaExceededError 10 10.5" },
+        { 10, 9, "RangeError undefined undefined" },
+        { NAN, -1, "TypeError undefined undefined" },
+        { -1, INFINITY, "TypeError undefined undefined" },
+    };
+    JSValue fun, exc, ret;
+    JSContext *ctxs[2];
+    JSContext *ctx;
+    const char *s;
+    size_t i, k;
+
+    JSRuntime *rt = new_runtime();
+    ctxs[0] = JS_NewContext(rt);
+    ctxs[1] = JS_NewContext(rt);
+    for (k = 0; k < countof(ctxs); k++) {
+        ctx = ctxs[k];
+        fun = eval(ctx, "(e => (e instanceof globalThis[e.name]) && "
+                        "`${e.name} ${e.quota} ${e.requested}`)");
+        assert(JS_IsFunction(ctx, fun));
+        for (i = 0; i < countof(tests); i++) {
+            ret = JS_ThrowQuotaExceededError(ctx, tests[i].quota,
+                                             tests[i].requested, "%s", "test");
+            assert(JS_IsException(ret));
+            exc = JS_GetException(ctx);
+            assert(JS_IsError(exc));
+            ret = JS_Call(ctx, fun, JS_UNDEFINED, 1, (JSValueConst *)&exc);
+            JS_FreeValue(ctx, exc);
+            s = JS_ToCString(ctx, ret);
+            assert(s);
+            assert(!strcmp(s, tests[i].expected));
+            JS_FreeCString(ctx, s);
+            JS_FreeValue(ctx, ret);
+        }
+        JS_FreeValue(ctx, fun);
+        ret = JS_NewQuotaExceededError(ctx, 1, 2, "test %d", 42);
+        assert(JS_IsError(ret));
+        assert(!JS_HasException(ctx));
+        s = JS_ToCString(ctx, ret);
+        assert(s);
+        assert(!strcmp(s, "QuotaExceededError: test 42"));
+        JS_FreeCString(ctx, s);
+        JS_FreeValue(ctx, ret);
+        // does *not* create a QuotaExceededError instance
+        ret = JS_NewDOMException(ctx, "QuotaExceededError", "test");
+        exc = JS_GetPropertyStr(ctx, ret, "quota");
+        assert(JS_IsUndefined(exc));
+        JS_FreeValue(ctx, ret);
+    }
+    JS_FreeContext(ctxs[0]);
+    JS_FreeContext(ctxs[1]);
     JS_FreeRuntime(rt);
 }
 
@@ -3351,6 +3415,7 @@ int main(void)
     dom_exception_added_twice();
     dom_exception_multiple_contexts();
     new_dom_exception();
+    quota_exceeded_error();
     large_allocation_accounting();
     backtrace_oom_current_exception();
     backtrace_oom_callsite_array();
