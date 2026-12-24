@@ -12475,7 +12475,13 @@ bool JS_IsDataView(JSValueConst val)
 
 bool JS_IsError(JSValueConst val)
 {
-    return JS_CLASS_ERROR == JS_GetClassID(val);
+    switch (JS_GetClassID(val)) {
+    case JS_CLASS_ERROR:
+    case JS_CLASS_DOM_EXCEPTION: // per spec: has an [[ErrorData]] slot
+        return true;
+    default:
+        return false;
+    }
 }
 
 /* used to avoid catching interrupt exceptions */
@@ -64713,7 +64719,7 @@ int JS_AddIntrinsicDOMException(JSContext *ctx)
                              countof(js_domexception_class_def)))
             return -1;
     }
-    proto = JS_NewObjectClass(ctx, JS_CLASS_ERROR);
+    proto = JS_NewObjectProto(ctx, ctx->class_proto[JS_CLASS_ERROR]);
     JS_SetPropertyFunctionList(ctx, proto,
                                js_domexception_proto_funcs,
                                countof(js_domexception_proto_funcs));

@@ -46,7 +46,14 @@ function test_properties() {
 	assert(Object.getOwnPropertyNames(ex), ["stack"]);
 }
 
+function test_is_error() {
+	assert(Error.isError(new DOMException()))
+	assert(!Error.isError(DOMException.prototype))
+	assert(!Error.isError(Object.create(DOMException.prototype)))
+}
+
 test_length();
 test_descriptors();
 test_code();
 test_properties();
+test_is_error()
