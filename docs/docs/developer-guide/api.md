@@ -115,6 +115,7 @@ Conventions:
 - [`JS_NewObjectClass`](#js_newobjectclass)
 - [`JS_NewObjectProtoClass`](#js_newobjectprotoclass)
 - [`JS_NewPromiseCapability`](#js_newpromisecapability)
+- [`JS_NewQuotaExceededError`](#js_newquotaexceedederror)
 - [`JS_NewRuntime`](#js_newruntime)
 - [`JS_NewRuntime3`](#js_newruntime3)
 - [`JS_NewString`](#js_newstring)
@@ -146,6 +147,7 @@ Conventions:
 - [`JS_ThrowInternalError`](#js_throwinternalerror)
 - [`JS_ThrowOutOfMemory`](#js_throwoutofmemory)
 - [`JS_ThrowPlainError`](#js_throwplainerror)
+- [`JS_ThrowQuotaExceededError`](#js_throwquotaexceedederror)
 - [`JS_ThrowRangeError`](#js_throwrangeerror)
 - [`JS_ThrowReferenceError`](#js_throwreferenceerror)
 - [`JS_ThrowSyntaxError`](#js_throwsyntaxerror)
@@ -1072,6 +1074,17 @@ Returns a new promise, and stores its resolve and reject functions in
 calling one of them with [`JS_Call`](#js_call). The caller owns all
 three values.
 
+### JS_NewQuotaExceededError
+
+```c
+JSValue JS_NewQuotaExceededError(JSContext *ctx, double quota, double requested, const char *fmt, ...);
+```
+
+Creates a `QuotaExceededError` with a `printf`-style message, without
+throwing it. Pass a negative number to set `quota` or `requested` to
+`null`. Throws a `TypeError` when either is not finite, and a `RangeError`
+when both are set and `requested` is less than `quota`.
+
 ### JS_NewRuntime
 
 ```c
@@ -1369,6 +1382,15 @@ JSValue JS_ThrowPlainError(JSContext *ctx, const char *fmt, ...);
 ```
 
 Like [`JS_ThrowTypeError`](#js_throwtypeerror), for an `Error`.
+
+### JS_ThrowQuotaExceededError
+
+```c
+JSValue JS_ThrowQuotaExceededError(JSContext *ctx, double quota, double requested, const char *fmt, ...);
+```
+
+Like [`JS_NewQuotaExceededError`](#js_newquotaexceedederror), but throws
+the object and returns `JS_EXCEPTION`.
 
 ### JS_ThrowRangeError
 
