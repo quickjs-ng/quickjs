@@ -4959,7 +4959,14 @@ JSValue js_std_await(JSContext *ctx, JSValue obj)
             int err;
             err = JS_ExecutePendingJob(JS_GetRuntime(ctx), &ctx1);
             if (err < 0) {
-                js_std_dump_error(ctx1);
+                JSValue exception = JS_GetException(ctx1);
+                if (JS_IsUncatchableError(exception)) {
+                    // the promise may never settle
+                    JS_FreeValue(ctx, obj);
+                    return JS_Throw(ctx, exception);
+                }
+                js_std_dump_error1(ctx1, exception);
+                JS_FreeValue(ctx1, exception);
             }
             if (err == 0)
                 js_std_promise_rejection_check(ctx);
