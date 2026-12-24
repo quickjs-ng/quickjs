@@ -65718,7 +65718,8 @@ static int js_uint8array_funcs_init(JSContext *ctx)
 
 int JS_AddIntrinsicAToB(JSContext *ctx)
 {
-    if (!JS_IsRegisteredClass(ctx->rt, JS_CLASS_DOM_EXCEPTION)) {
+    // classes are per runtime, prototypes per context
+    if (JS_IsNull(ctx->class_proto[JS_CLASS_DOM_EXCEPTION])) {
         if (JS_AddIntrinsicDOMException(ctx))
             return -1;
     }
