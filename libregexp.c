@@ -546,6 +546,7 @@ static __maybe_unused void lre_dump_bytecode(const uint8_t *buf,
         case REOP_split_next_first:
         case REOP_lookahead:
         case REOP_negative_lookahead:
+        case REOP_greedy_next:
             val = get_u32(buf + pos + 1);
             val += (pos + 5);
             printf(" %u", val);
@@ -598,6 +599,7 @@ static __maybe_unused void lre_dump_bytecode(const uint8_t *buf,
             break;
         case REOP_set_char_pos:
         case REOP_check_advance:
+        case REOP_greedy_prev:
             val = buf[pos + 1];
             printf(" r%u", val);
             break;
@@ -1670,6 +1672,77 @@ static bool re_need_check_adv_and_capture_init(bool *pneed_capture_init,
     return need_check_adv;
 }
 
+static bool re_is_single_char_op(const uint8_t *bc_buf, int bc_buf_len)
+{
+    int len;
+
+    if (bc_buf_len == 0)
+        return false;
+    len = reopcode_info[bc_buf[0]].size;
+    switch(bc_buf[0]) {
+    case REOP_range:
+    case REOP_range_i:
+        len += get_u16(bc_buf + 1) * 4;
+        break;
+    case REOP_range32:
+    case REOP_range32_i:
+        len += get_u16(bc_buf + 1) * 8;
+        break;
+    case REOP_char:
+    case REOP_char_i:
+    case REOP_char32:
+    case REOP_char32_i:
+    case REOP_dot:
+    case REOP_any:
+    case REOP_space:
+    case REOP_not_space:
+        break;
+    default:
+        return false;
+    }
+    return len == bc_buf_len;
+}
+
+//     X{n}               if n > 0
+//     set_char_pos r
+//     split_next_first B
+//  A: X
+//     greedy_next A
+//  B: greedy_prev r
+static int re_emit_greedy_loop(REParseState *s, int start, int quant_min)
+{
+    DynBuf *bc = &s->byte_code;
+    int len, pos;
+
+    len = bc->size - start;
+    if (quant_min > 0) {
+        if (quant_min > 1) {
+            if (dbuf_insert(bc, start, 6))
+                return -1;
+            bc->buf[start] = REOP_set_i32;
+            bc->buf[start + 1] = 0;
+            put_u32(bc->buf + start + 2, quant_min);
+            start += 6;
+            re_emit_goto_u8(s, REOP_loop, 0, start);
+        }
+        pos = bc->size;
+        if (dbuf_put_self(bc, start, len))
+            return -1;
+        start = pos;
+    }
+    if (dbuf_insert(bc, start, 7))
+        return -1;
+    pos = start;
+    bc->buf[pos++] = REOP_set_char_pos;
+    bc->buf[pos++] = 0;
+    bc->buf[pos++] = REOP_split_next_first;
+    put_u32(bc->buf + pos, len + 5);
+    pos += 4;
+    re_emit_goto(s, REOP_greedy_next, pos);
+    re_emit_op_u8(s, REOP_greedy_prev, 0);
+    return 0;
+}
+
 /* '*pp' is the first char after '<' */
 static int re_parse_group_name(char *buf, int buf_size, const uint8_t **pp)
 {
@@ -2330,7 +2403,11 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                 }
 
                 len = s->byte_code.size - last_atom_start;
-                if (quant_min == 0) {
+                if (greedy && quant_max == INT32_MAX &&
+                    re_is_single_char_op(s->byte_code.buf + last_atom_start, len)) {
+                    if (re_emit_greedy_loop(s, last_atom_start, quant_min))
+                        goto out_of_memory;
+                } else if (quant_min == 0) {
                     /* need to reset the capture in case the atom is
                        not executed */
                     if (!need_capture_init && last_capture_count != s->capture_count) {
@@ -2520,6 +2597,7 @@ static int compute_register_count(uint8_t *bc_buf, int bc_buf_len)
             }
             break;
         case REOP_check_advance:
+        case REOP_greedy_prev:
         case REOP_loop:
         case REOP_loop_split_goto_first:
         case REOP_loop_split_next_first:
@@ -3191,6 +3269,29 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
             pc++;
             if (capture[idx] == cptr)
                 goto no_match;
+            break;
+        case REOP_greedy_next:
+            // the atom doesn't save states so the top one is from the split
+            bp[-2].ptr = (uint8_t *)cptr;
+            val = get_u32(pc);
+            pc += 4 + (int)val;
+            if (lre_poll_timeout(s))
+                return LRE_RET_TIMEOUT;
+            break;
+        case REOP_greedy_prev:
+            idx = 2 * s->capture_count + pc[0];
+            pc++;
+            if (cptr != capture[idx]) {
+                const uint8_t *cptr1 = cptr;
+                PREV_CHAR(cptr1, capture[idx], cbuf_type);
+                CHECK_STACK_SPACE(3);
+                sp[0].ptr = (uint8_t *)(pc - 2);
+                sp[1].ptr = (uint8_t *)cptr1;
+                sp[2].bp.val = bp - s->stack_buf;
+                sp[2].bp.type = RE_EXEC_STATE_SPLIT;
+                sp += 3;
+                bp = sp;
+            }
             break;
         case REOP_word_boundary:
         case REOP_word_boundary_i:

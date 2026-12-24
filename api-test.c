@@ -3301,6 +3301,25 @@ static void regexp_class_strings_bytecode(void)
     }
 }
 
+// https://github.com/quickjs-ng/quickjs/issues/2043
+static void regexp_greedy_loop_memory(void)
+{
+    static const char code[] =
+        "[/<([^]*)>/, /<(.*)>/, /<([^<]*)>/, /<(x+)>/, /<(x{2,})>/]"
+        ".every(re => re.exec(text)[1].length === 1e6)";
+    JSMemoryUsage stats;
+
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    assert_js(ctx, "var text = '<' + 'x'.repeat(1e6) + '>'; true");
+    JS_ComputeMemoryUsage(rt, &stats);
+    // room for the 1 MB capture but not for a backtracking state per character
+    JS_SetMemoryLimit(rt, (size_t)stats.malloc_size + 4 * 1024 * 1024);
+    assert_js(ctx, code);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
     cfunctions();
@@ -3358,6 +3377,7 @@ int main(void)
     string_hash_8_and_16_bits();
     random_bytes();
     regexp_class_strings_bytecode();
+    regexp_greedy_loop_memory();
     new_context_creates_no_atoms();
     read_obj_rom_data();
     embedder_clocks();
