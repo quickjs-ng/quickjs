@@ -1198,6 +1198,28 @@ static void dom_exception_added_twice(void)
     JS_FreeRuntime(rt);
 }
 
+static void dom_exception_multiple_contexts(void)
+{
+    JSContext *ctxs[2];
+    JSValue ret;
+    int i;
+
+    JSRuntime *rt = new_runtime();
+    for (i = 0; i < 2; i++)
+        ctxs[i] = JS_NewContext(rt);
+    for (i = 0; i < 2; i++) {
+        ret = eval(ctxs[i], "try { atob('a') } catch (e) { "
+                            "  e instanceof DOMException && "
+                            "  e.name === 'InvalidCharacterError' }");
+        assert(JS_IsBool(ret));
+        assert(true == JS_ToBool(ctxs[i], ret));
+        JS_FreeValue(ctxs[i], ret);
+    }
+    for (i = 0; i < 2; i++)
+        JS_FreeContext(ctxs[i]);
+    JS_FreeRuntime(rt);
+}
+
 static void backtrace_oom_callsite_array(void)
 {
     static const char setup_code[] =
@@ -3304,6 +3326,7 @@ int main(void)
     dump_memory_usage();
     new_errors();
     dom_exception_added_twice();
+    dom_exception_multiple_contexts();
     large_allocation_accounting();
     backtrace_oom_current_exception();
     backtrace_oom_callsite_array();
