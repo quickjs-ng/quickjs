@@ -1220,6 +1220,29 @@ static void dom_exception_multiple_contexts(void)
     JS_FreeRuntime(rt);
 }
 
+static void new_dom_exception(void)
+{
+    JSValue global, obj, ret;
+
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    obj = JS_NewDOMException(ctx, "AbortError", "%s %d", "test", 42);
+    assert(!JS_IsException(obj));
+    assert(!JS_HasException(ctx));
+    assert(JS_IsError(obj));
+    global = JS_GetGlobalObject(ctx);
+    assert(1 == JS_SetPropertyStr(ctx, global, "e", obj));
+    JS_FreeValue(ctx, global);
+    ret = eval(ctx, "e instanceof DOMException && e.name === 'AbortError' && "
+                    "e.message === 'test 42' && e.code === 20 && "
+                    "typeof e.stack === 'string'");
+    assert(JS_IsBool(ret));
+    assert(JS_ToBool(ctx, ret) == true);
+    JS_FreeValue(ctx, ret);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 static void backtrace_oom_callsite_array(void)
 {
     static const char setup_code[] =
@@ -3327,6 +3350,7 @@ int main(void)
     new_errors();
     dom_exception_added_twice();
     dom_exception_multiple_contexts();
+    new_dom_exception();
     large_allocation_accounting();
     backtrace_oom_current_exception();
     backtrace_oom_callsite_array();
