@@ -39300,7 +39300,7 @@ typedef enum BCTagEnum {
     BC_TAG_SYMBOL,
 } BCTagEnum;
 
-#define BC_VERSION 31
+#define BC_VERSION 32
 
 typedef struct BCWriterState {
     JSContext *ctx;
