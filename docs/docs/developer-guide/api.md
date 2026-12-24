@@ -725,7 +725,7 @@ Returns true when `v` is `true` or `false`.
 bool JS_IsError(JSValueConst val);
 ```
 
-Returns true when `val` is an `Error` object.
+Returns true when `val` is an `Error` or `DOMException` object.
 
 ### JS_IsException
 
