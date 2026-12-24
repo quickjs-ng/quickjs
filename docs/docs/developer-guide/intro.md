@@ -267,6 +267,42 @@ Native ES6 modules are supported and can be dynamically or statically
 linked. The standard library `quickjs-libc.c` is a good example
 of a native module.
 
+## Node-API addons
+
+When built with `QJS_ENABLE_NAPI` (see [Building](../building#node-api)),
+the engine implements `js_native_api.h` up to Node-API version 10.
+
+The engine does not open shared libraries. The embedder loads the addon,
+looks up its `napi_register_module_v1` function and passes it to
+`JS_NewNapiAddon()`, which calls it and returns the addon's exports:
+
+```c
+JSNapiInitFunc *init = dlsym(handle, "napi_register_module_v1");
+JSValue exports = JS_NewNapiAddon(ctx, init);
+```
+
+`node_api.h` also declares `napi_module_register()` for addons built
+against old versions of node, `napi_get_node_version()` and the
+`napi_*_buffer` functions. Those live in `qjs.c`, not in the engine. An
+embedder that wants to support addons that use them has to supply them.
+
+Every call to `JS_NewNapiAddon()` creates a `napi_env` for the addon.
+Its lifetime is tied to the context:
+
+- Finalizers never run during garbage collection. They are queued and
+  run from a job, so call `JS_ExecutePendingJob()` regularly.
+- When the last reference to the context is released with
+  `JS_FreeContext()`, all finalizers of its addons run, also those of
+  objects that are still alive, followed by the instance data
+  finalizers. Calling a function of the addon afterwards throws a
+  `TypeError`.
+- If that `JS_FreeContext()` call is made during garbage collection, for
+  example from a class finalizer, the finalizers run in
+  `JS_FreeRuntime()` instead.
+- The finalizer of an external `ArrayBuffer` that is still alive at that
+  point runs when the buffer is freed. Its `napi_env` has no context
+  anymore; it should only release the memory.
+
 ## Memory handling
 
 Use `JS_SetMemoryLimit()` to set a global memory allocation limit

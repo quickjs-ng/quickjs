@@ -1010,6 +1010,14 @@ JS_EXTERN JSValue JS_NewProxy(JSContext *ctx, JSValueConst target,
 JS_EXTERN JSValue JS_NewDate(JSContext *ctx, double epoch_ms);
 JS_EXTERN bool JS_IsDate(JSValueConst v);
 
+// Calls a Node-API addon's init function, usually its
+// napi_register_module_v1(), and returns the exports.
+struct napi_env__;
+struct napi_value__;
+typedef struct napi_value__ *JSNapiInitFunc(struct napi_env__ *env,
+                                            struct napi_value__ *exports);
+JS_EXTERN JSValue JS_NewNapiAddon(JSContext *ctx, JSNapiInitFunc *init);
+
 JS_EXTERN JSValue JS_GetProperty(JSContext *ctx, JSValueConst this_obj, JSAtom prop);
 JS_EXTERN JSValue JS_GetPropertyUint32(JSContext *ctx, JSValueConst this_obj,
                                        uint32_t idx);

@@ -31,6 +31,15 @@ usage: qjs [options] [file [args]]
 -q  --quit         just instantiate the interpreter and quit
 ```
 
+When `qjs` is built with [Node-API](./building#node-api) support, the
+`--napi` option adds a global `napi(path)` function. It loads the addon
+at `path` and returns its exports:
+
+```js
+const addon = napi("./build/hello.so")
+print(addon.hello())
+```
+
 The following dump flags are supported:
 
 ```

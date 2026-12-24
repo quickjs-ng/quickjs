@@ -5,3 +5,4 @@ option('cli_mimalloc', type: 'feature', value: 'disabled', description: 'build q
 option('docdir', type: 'string', description: 'documentation directory')
 option('parser', type: 'boolean', value: true, description: 'Enable JS source code parser')
 option('os_clock', type: 'boolean', value: true, description: 'Read the OS clock and time zone when no JSRuntimeOptions callback is set')
+option('napi', type: 'boolean', value: false, description: 'Enable Node-API (experimental)')

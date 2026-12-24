@@ -20,6 +20,8 @@ const quickjs_opcode_h = loadFile("quickjs-opcode.h")
 const gen_builtin_array_fromasync_h = loadFile("builtin-array-fromasync.h")
 const gen_builtin_iterator_zip_h = loadFile("builtin-iterator-zip.h")
 const gen_builtin_iterator_zip_keyed_h = loadFile("builtin-iterator-zip-keyed.h")
+const js_native_api_h = loadFile("js_native_api.h")
+const js_native_api_types_h = loadFile("js_native_api_types.h")
 
 let source = "#if defined(QJS_BUILD_LIBC) && defined(__linux__) && !defined(_GNU_SOURCE)\n"
            + "#define _GNU_SOURCE\n"
@@ -49,5 +51,8 @@ source = source.replace(/#include "builtin-iterator-zip.h"/g,
                         gen_builtin_iterator_zip_h)
 source = source.replace(/#include "builtin-iterator-zip-keyed.h"/g,
                         gen_builtin_iterator_zip_keyed_h)
+source = source.replace(/#include "js_native_api.h"/g, js_native_api_h)
+source = source.replace(/#include "js_native_api_types.h"/g,
+                        js_native_api_types_h)
 source = source.replace(/#include "[^"]+"/g, "")
 writeFile(execArgv[2] ?? "quickjs-amalgam.c", source)
