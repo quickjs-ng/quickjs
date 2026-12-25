@@ -27,6 +27,7 @@ import {assert} from "./assert.js"
 
 // both zeros, and every NaN
 ;(function() {
+    const is_big_endian = (1 === new Uint8Array(new Uint16Array([1]).buffer)[1]);
     const f64 = new Float64Array(1)
     const u32 = new Uint32Array(f64.buffer)
     const m = new Map
@@ -35,8 +36,13 @@ import {assert} from "./assert.js"
     assert(Object.is(m.keys().next().value, 0), true)
     m.set(NaN, "nan")
     for (const bits of [0x7FF80000, 0xFFF80000, 0x7FF00000, 0xFFFFFFFF]) {
-        u32[0] = 1
-        u32[1] = bits
+        if(is_big_endian) {
+            u32[0] = bits
+            u32[1] = 1
+        } else {
+            u32[0] = 1
+            u32[1] = bits
+        }
         assert(Number.isNaN(f64[0]), true)
         assert(m.get(f64[0]), "nan")
     }
