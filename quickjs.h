@@ -1219,6 +1219,15 @@ typedef void JSPromiseHook(JSContext *ctx, JSPromiseHookType type,
 JS_EXTERN void JS_SetPromiseHook(JSRuntime *rt, JSPromiseHook promise_hook,
                                  void *opaque);
 
+// A value that follows the asynchronous flow of the code: jobs and promise
+// reactions run with the value that was current when they were queued or
+// registered. FinalizationRegistry callbacks run with undefined.
+// Callbacks from the embedder (timers, I/O, deferred JS_LoadModule) are not
+// tracked, save and restore the value around them.
+// Get returns a new reference, set does not take ownership of val.
+JS_EXTERN JSValue JS_GetContinuationData(JSRuntime *rt);
+JS_EXTERN void JS_SetContinuationData(JSRuntime *rt, JSValueConst val);
+
 /* is_handled = true means that the rejection is handled */
 typedef void JSHostPromiseRejectionTracker(JSContext *ctx, JSValueConst promise,
                                            JSValueConst reason,

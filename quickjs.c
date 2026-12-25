@@ -421,6 +421,9 @@ struct JSRuntime {
 
     JSPromiseHook *promise_hook;
     void *promise_hook_opaque;
+    // carried by every job and promise reaction from where it is queued to
+    // where it runs, see JS_SetContinuationData
+    JSValue continuation_data;
     // for smuggling the parent promise from js_promise_then
     // to js_promise_constructor
     JSValueLink *parent_promise;
@@ -1117,6 +1120,7 @@ typedef struct JSJobEntry {
     struct list_head link;
     JSContext *ctx;
     JSJobFunc *job_func;
+    JSValue continuation_data;
     int argc;
     JSValue argv[];
 } JSJobEntry;
@@ -1287,6 +1291,7 @@ typedef struct JSPromiseReactionData {
     struct list_head link; /* not used in promise_reaction_job */
     JSValue resolving_funcs[2];
     JSValue handler;
+    JSValue continuation_data;
 } JSPromiseReactionData;
 
 enum {
@@ -2444,6 +2449,8 @@ JSRuntime *JS_NewRuntime3(const JSRuntimeOptions *options)
     js_arena_init(rt);
     rt->malloc_gc_threshold = 256 * 1024;
 
+    rt->continuation_data = JS_UNDEFINED;
+
     init_list_head(&rt->context_list);
 #ifdef QJS_ENABLE_NAPI
     init_list_head(&rt->napi_envs);
@@ -2711,8 +2718,9 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
 }
 
 /* return 0 if OK, < 0 if exception */
-int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
-                  int argc, JSValueConst *argv)
+static int enqueue_job(JSContext *ctx, JSJobFunc *job_func,
+                       JSValueConst continuation_data,
+                       int argc, JSValueConst *argv)
 {
     JSRuntime *rt = ctx->rt;
     JSJobEntry *e;
@@ -2725,12 +2733,19 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
         return -1;
     e->ctx = ctx;
     e->job_func = job_func;
+    e->continuation_data = js_dup(continuation_data);
     e->argc = argc;
     for(i = 0; i < argc; i++) {
         e->argv[i] = js_dup(argv[i]);
     }
     list_add_tail(&e->link, &rt->job_list);
     return 0;
+}
+
+int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
+                  int argc, JSValueConst *argv)
+{
+    return enqueue_job(ctx, job_func, ctx->rt->continuation_data, argc, argv);
 }
 
 bool JS_IsJobPending(JSRuntime *rt)
@@ -2752,7 +2767,7 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
 {
     JSContext *ctx;
     JSJobEntry *e;
-    JSValue res;
+    JSValue res, saved, data;
     int i, ret;
 
     if (list_empty(&rt->job_list)) {
@@ -2764,7 +2779,13 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
     e = list_entry(rt->job_list.next, JSJobEntry, link);
     list_del(&e->link);
     ctx = e->ctx;
+    saved = rt->continuation_data;
+    rt->continuation_data = e->continuation_data;
     res = e->job_func(e->ctx, e->argc, vc(e->argv));
+    /* restore first, freeing the data can run a finalizer that queues a job */
+    data = rt->continuation_data;
+    rt->continuation_data = saved;
+    JS_FreeValue(ctx, data);
     for(i = 0; i < e->argc; i++)
         JS_FreeValue(ctx, e->argv[i]);
     if (JS_IsException(res))
@@ -2873,9 +2894,11 @@ void JS_FreeRuntime(JSRuntime *rt)
 #endif
     rt->in_free = true;
     JS_FreeValueRT(rt, rt->current_exception);
+    JS_SetContinuationData(rt, JS_UNDEFINED);
 
     list_for_each_safe(el, el1, &rt->job_list) {
         JSJobEntry *e = list_entry(el, JSJobEntry, link);
+        JS_FreeValueRT(rt, e->continuation_data);
         for(i = 0; i < e->argc; i++)
             JS_FreeValueRT(rt, e->argv[i]);
         js_free_rt(rt, e);
@@ -56488,6 +56511,7 @@ static void promise_reaction_data_free(JSRuntime *rt,
     JS_FreeValueRT(rt, rd->resolving_funcs[0]);
     JS_FreeValueRT(rt, rd->resolving_funcs[1]);
     JS_FreeValueRT(rt, rd->handler);
+    JS_FreeValueRT(rt, rd->continuation_data);
     js_free_rt(rt, rd);
 }
 
@@ -56551,6 +56575,18 @@ void JS_SetPromiseHook(JSRuntime *rt, JSPromiseHook promise_hook, void *opaque)
     rt->promise_hook_opaque = opaque;
 }
 
+JSValue JS_GetContinuationData(JSRuntime *rt)
+{
+    return js_dup(rt->continuation_data);
+}
+
+void JS_SetContinuationData(JSRuntime *rt, JSValueConst val)
+{
+    JSValue old = rt->continuation_data;
+    rt->continuation_data = js_dup(val);
+    JS_FreeValueRT(rt, old);
+}
+
 void JS_SetHostPromiseRejectionTracker(JSRuntime *rt,
                                        JSHostPromiseRejectionTracker *cb,
                                        void *opaque)
@@ -56602,7 +56638,9 @@ static void fulfill_or_reject_promise(JSContext *ctx, JSValueConst promise,
         args[2] = rd->handler;
         args[3] = js_bool(is_reject);
         args[4] = value;
-        JS_EnqueueJob(ctx, promise_reaction_job, 5, args);
+        /* the job gets the continuation data of the registration, not of the
+           code that settles the promise */
+        enqueue_job(ctx, promise_reaction_job, rd->continuation_data, 5, args);
         list_del(&rd->link);
         promise_reaction_data_free(ctx->rt, rd);
     }
@@ -56811,6 +56849,7 @@ static void js_promise_mark(JSRuntime *rt, JSValueConst val,
             JS_MarkValue(rt, rd->resolving_funcs[0], mark_func);
             JS_MarkValue(rt, rd->resolving_funcs[1], mark_func);
             JS_MarkValue(rt, rd->handler, mark_func);
+            JS_MarkValue(rt, rd->continuation_data, mark_func);
         }
     }
     JS_MarkValue(rt, s->promise_result, mark_func);
@@ -57406,6 +57445,7 @@ static __exception int perform_promise_then(JSContext *ctx,
         if (!JS_IsFunction(ctx, handler))
             handler = JS_UNDEFINED;
         rd->handler = js_dup(handler);
+        rd->continuation_data = js_dup(ctx->rt->continuation_data);
         rd_array[i] = rd;
     }
 
@@ -57422,7 +57462,7 @@ static __exception int perform_promise_then(JSContext *ctx,
         args[2] = rd->handler;
         args[3] = js_bool(i);
         args[4] = s->promise_result;
-        JS_EnqueueJob(ctx, promise_reaction_job, 5, args);
+        enqueue_job(ctx, promise_reaction_job, rd->continuation_data, 5, args);
         for(i = 0; i < 2; i++)
             promise_reaction_data_free(ctx->rt, rd_array[i]);
     }
@@ -64368,7 +64408,8 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref)
                 JSValueConst args[2];
                 args[0] = fre->cb;
                 args[1] = fre->held_val;
-                JS_EnqueueJob(fre->ctx, js_finrec_job, 2, args);
+                /* not the data of the code that happened to free the object */
+                enqueue_job(fre->ctx, js_finrec_job, JS_UNDEFINED, 2, args);
             }
             js_finrec_free(rt, fre);
             break;
