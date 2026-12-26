@@ -1166,6 +1166,8 @@ struct JSShape {
     int prop_count; /* include deleted properties */
     int deleted_prop_count;
     JSShape *shape_hash_next; /* in JSRuntime.shape_hash[h] list */
+    JSShape *prev; /* parent shape kept alive for repeated transitions */
+    JSShape *last_child; /* non-owning 1-slot transition cache */
     JSObject *proto;
     uint32_t hash_table[]; /* prop_hash_mask + 1 elements, then prop[prop_size] */
 };
@@ -1952,9 +1954,12 @@ static void js_arena_free(JSRuntime *rt, void *ptr)
                      &rt->arena_state.free_arena_list[block_size_idx]);
         ar->n_used_blocks--;
         if (unlikely(ar->n_used_blocks == 0)) {
-            list_del(&ar->link);
-            list_del(&ar->free_link);
-            rt->mf.js_free(rt->malloc_state.opaque, ar);
+            struct list_head *head = &rt->arena_state.free_arena_list[block_size_idx];
+            if (ar->free_link.next != head || ar->free_link.prev != head) {
+                list_del(&ar->link);
+                list_del(&ar->free_link);
+                rt->mf.js_free(rt->malloc_state.opaque, ar);
+            }
         }
     }
 }
@@ -6113,6 +6118,8 @@ static inline JSShape *js_new_shape_nohash(JSContext *ctx, JSObject *proto,
     sh->prop_count = 0;
     sh->deleted_prop_count = 0;
     sh->is_hashed = false;
+    sh->prev = NULL;
+    sh->last_child = NULL;
     sh->prop_hash_seed = rt->prop_hash_seed;
     return sh;
 }
@@ -6201,6 +6208,8 @@ static JSShape *js_clone_shape(JSContext *ctx, JSShape *sh1)
     JS_REF_COUNT(sh) = 1;
     add_gc_object(ctx->rt, &sh->header, JS_GC_OBJ_TYPE_SHAPE);
     sh->is_hashed = false;
+    sh->prev = NULL;
+    sh->last_child = NULL;
     if (sh->proto) {
         js_dup(JS_MKPTR(JS_TAG_OBJECT, sh->proto));
     }
@@ -6216,12 +6225,26 @@ static JSShape *js_dup_shape(JSShape *sh)
     return sh;
 }
 
+static void js_free_shape(JSRuntime *rt, JSShape *sh);
+
+static void js_shape_detach_prev(JSRuntime *rt, JSShape *sh)
+{
+    if (sh->prev) {
+        if (sh->prev->last_child == sh)
+            sh->prev->last_child = NULL;
+        js_free_shape(rt, sh->prev);
+        sh->prev = NULL;
+    }
+}
+
 static void js_free_shape0(JSRuntime *rt, JSShape *sh)
 {
     uint32_t i;
     JSShapeProperty *pr;
 
     assert(JS_REF_COUNT(sh) == 0);
+    assert(sh->last_child == NULL);
+    js_shape_detach_prev(rt, sh);
     if (sh->is_hashed)
         js_shape_hash_unlink(rt, sh);
     if (sh->proto != NULL) {
@@ -6408,6 +6431,7 @@ static int add_shape_property(JSContext *ctx, JSShape **psh,
                            JS_PROP_COUNT_MAX);
         return -1;
     }
+    js_shape_detach_prev(rt, sh);
     /* update the shape hash */
     if (sh->is_hashed) {
         js_shape_hash_unlink(rt, sh);
@@ -7770,6 +7794,9 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
             JSShape *sh = (JSShape *)gp;
             if (sh->proto != NULL) {
                 mark_func(rt, &sh->proto->header);
+            }
+            if (sh->prev != NULL) {
+                mark_func(rt, &sh->prev->header);
             }
         }
         break;
@@ -10650,8 +10677,15 @@ static JSProperty *add_property(JSContext *ctx,
     }
     sh = p->shape;
     if (sh->is_hashed) {
-        /* try to find an existing shape */
-        new_sh = find_hashed_shape_prop(ctx->rt, sh, prop, prop_flags);
+        JSShape *child = sh->last_child;
+        if (likely(child &&
+                   get_shape_prop(child)[sh->prop_count].atom == prop &&
+                   get_shape_prop(child)[sh->prop_count].flags == prop_flags)) {
+            new_sh = child;
+        } else {
+            /* try to find an existing shape */
+            new_sh = find_hashed_shape_prop(ctx->rt, sh, prop, prop_flags);
+        }
         if (new_sh) {
             /* matching shape found: use it */
             /*  the property array may need to be resized */
@@ -10662,6 +10696,12 @@ static JSProperty *add_property(JSContext *ctx,
                 if (!new_prop)
                     return NULL;
                 p->prop = new_prop;
+            }
+            if (unlikely(!new_sh->prev && sh->prop_count < 32)) {
+                new_sh->prev = js_dup_shape(sh);
+                sh->last_child = new_sh;
+            } else if (new_sh->prev == sh) {
+                sh->last_child = new_sh;
             }
             p->shape = js_dup_shape(new_sh);
             js_free_shape(ctx->rt, sh);
@@ -11680,6 +11720,7 @@ static int js_shape_prepare_update(JSContext *ctx, JSObject *p,
             if (pprs)
                 *pprs = &get_shape_prop(sh)[idx];
         } else {
+            js_shape_detach_prev(ctx->rt, sh);
             js_shape_hash_unlink(ctx->rt, sh);
             sh->is_hashed = false;
         }
@@ -24094,10 +24135,35 @@ static int json_parse_string(JSParseState *s, const uint8_t **pp)
     uint32_t c;
     StringBuffer b_s, *b = &b_s;
 
+    p = *pp;
+    {
+        const uint8_t *p_start = p;
+        while (p < s->buf_end && *p != '"' && *p != '\\' && *p >= 0x20 && *p < 0x80)
+            p++;
+        if (likely(p < s->buf_end && *p == '"')) {
+            size_t len = p - p_start;
+            JSValue str;
+            if (len == 0) {
+                str = js_empty_string(s->ctx->rt);
+            } else if (unlikely(len > JS_STRING_LEN_MAX)) {
+                JS_ThrowInternalError(s->ctx, "string too long");
+                return -1;
+            } else {
+                str = js_new_string8_len(s->ctx, (const char *)p_start, (int)len);
+                if (unlikely(JS_IsException(str)))
+                    return -1;
+            }
+            s->token.val = TOK_STRING;
+            s->token.u.str.sep = '"';
+            s->token.u.str.str = str;
+            *pp = p + 1;
+            return 0;
+        }
+        p = p_start;
+    }
+
     if (string_buffer_init(s->ctx, b, 48))
         goto fail;
-
-    p = *pp;
     for(;;) {
         if (p >= s->buf_end) {
             goto end_of_input;
@@ -24182,9 +24248,16 @@ static int json_parse_number(JSParseState *s, const uint8_t **pp)
 {
     const uint8_t *p = *pp;
     const uint8_t *p_start = p;
+    bool neg = false;
+    uint32_t val = 0;
+    const uint8_t *d_start;
 
-    if (*p == '+' || *p == '-')
+    if (*p == '-') {
+        neg = true;
         p++;
+    } else if (*p == '+') {
+        p++;
+    }
 
     if (!is_digit(*p))
         return js_parse_error(s, "Unexpected token '%c'", *p_start);
@@ -24192,8 +24265,19 @@ static int json_parse_number(JSParseState *s, const uint8_t **pp)
     if (p[0] == '0' && is_digit(p[1]))
         return json_parse_error(s, p, "Unexpected number");
 
-    while (is_digit(*p))
+    d_start = p;
+    while (is_digit(*p)) {
+        val = val * 10 + (*p - '0');
         p++;
+    }
+
+    if (likely(*p != '.' && *p != 'e' && *p != 'E' &&
+               (size_t)(p - d_start) <= 9 && !(neg && val == 0))) {
+        s->token.val = TOK_NUMBER;
+        s->token.u.num.val = js_int32(neg ? -(int32_t)val : (int32_t)val);
+        *pp = p;
+        return 0;
+    }
 
     if (*p == '.') {
         p++;
@@ -24212,7 +24296,7 @@ static int json_parse_number(JSParseState *s, const uint8_t **pp)
             p++;
     }
     s->token.val = TOK_NUMBER;
-    s->token.u.num.val = js_float64(strtod((const char *)p_start, NULL));
+    s->token.u.num.val = js_number(strtod((const char *)p_start, NULL));
     *pp = p;
     return 0;
 }
