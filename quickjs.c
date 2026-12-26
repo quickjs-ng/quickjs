@@ -4836,7 +4836,7 @@ static no_inline int string_buffer_realloc(StringBuffer *s, int new_len, int c)
         JS_ThrowRangeError(s->ctx, "invalid string length");
         return string_buffer_set_error(s);
     }
-    new_size = min_int(max_int(new_len, s->size * 3 / 2), JS_STRING_LEN_MAX);
+    new_size = min_int(max_int(new_len, s->size + s->size / 2), JS_STRING_LEN_MAX);
     if (!s->is_wide_char && c >= 0x100) {
         return string_buffer_widen(s, new_size);
     }
@@ -5302,6 +5302,10 @@ const char *JS_ToCStringLen2(JSContext *ctx, size_t *plen, JSValueConst val1,
         /* Allocate 3 bytes per 16 bit code point. Surrogate pairs may
            produce 4 bytes but use 2 code points.
          */
+        if (len > INT_MAX / 3) {
+            JS_ThrowOutOfMemory(ctx);
+            goto fail;
+        }
         str_new = js_alloc_string(ctx, len * 3, 0);
         if (!str_new)
             goto fail;
@@ -48049,8 +48053,8 @@ static JSValue js_string_concat(JSContext *ctx, JSValueConst this_val,
             goto slow_path;
         len += p->len;
     }
-    if (len > INT_MAX>>is_wide_char)
-        return JS_ThrowOutOfMemory(ctx);
+    if (len > JS_STRING_LEN_MAX)
+        return JS_ThrowRangeError(ctx, "invalid string length");
     p = JS_VALUE_GET_STRING(this_val);
     if (p->len == len)
         return js_dup(this_val);
