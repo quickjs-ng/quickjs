@@ -201,6 +201,7 @@ enum {
     JS_CLASS_WEAK_REF,
     JS_CLASS_FINALIZATION_REGISTRY,
     JS_CLASS_DOM_EXCEPTION,
+    JS_CLASS_QUOTA_EXCEEDED_ERROR, // must follow JS_CLASS_DOM_EXCEPTION
     JS_CLASS_CALL_SITE,
     JS_CLASS_RAWJSON,
 
@@ -8580,8 +8581,10 @@ static bool can_add_backtrace(JSValueConst obj)
     if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
         return false;
     p = JS_VALUE_GET_OBJ(obj);
-    if (p->class_id != JS_CLASS_DOM_EXCEPTION)
+    if (p->class_id != JS_CLASS_DOM_EXCEPTION &&
+        p->class_id != JS_CLASS_QUOTA_EXCEEDED_ERROR) {
         return false;
+    }
     if (find_own_property1(p, JS_ATOM_stack))
         return false;
     return true;
@@ -12541,7 +12544,9 @@ bool JS_IsError(JSValueConst val)
 {
     switch (JS_GetClassID(val)) {
     case JS_CLASS_ERROR:
-    case JS_CLASS_DOM_EXCEPTION: // per spec: has an [[ErrorData]] slot
+    // per spec: DOMExceptions have an [[ErrorData]] slot
+    case JS_CLASS_DOM_EXCEPTION:
+    case JS_CLASS_QUOTA_EXCEEDED_ERROR:
         return true;
     default:
         return false;
@@ -39247,7 +39252,7 @@ typedef enum BCTagEnum {
     BC_TAG_SYMBOL,
 } BCTagEnum;
 
-#define BC_VERSION 30
+#define BC_VERSION 31
 
 typedef struct BCWriterState {
     JSContext *ctx;
@@ -64595,6 +64600,8 @@ typedef struct JSDOMExceptionData {
     JSValue name;
     JSValue message;
     int code;
+    double quota;     // QuotaExceededError only, negative == null
+    double requested; // ditto
 } JSDOMExceptionData;
 
 typedef struct JSDOMExceptionNameDef {
@@ -64632,7 +64639,8 @@ static const JSDOMExceptionNameDef js_dom_exception_names_table[] = {
 
 static void js_domexception_finalizer(JSRuntime *rt, JSValueConst val)
 {
-    JSDOMExceptionData *s = JS_GetOpaque(val, JS_CLASS_DOM_EXCEPTION);
+    JSClassID class_id;
+    JSDOMExceptionData *s = JS_GetAnyOpaque(val, &class_id);
     if (s) {
         JS_FreeValueRT(rt, s->name);
         JS_FreeValueRT(rt, s->message);
@@ -64643,21 +64651,34 @@ static void js_domexception_finalizer(JSRuntime *rt, JSValueConst val)
 static void js_domexception_mark(JSRuntime *rt, JSValueConst val,
                                  JS_MarkFunc *mark_func)
 {
-    JSDOMExceptionData *s = JS_GetOpaque(val, JS_CLASS_DOM_EXCEPTION);
+    JSClassID class_id;
+    JSDOMExceptionData *s = JS_GetAnyOpaque(val, &class_id);
     if (s) {
         JS_MarkValue(rt, s->name, mark_func);
         JS_MarkValue(rt, s->message, mark_func);
     }
 }
 
+static JSDOMExceptionData *js_domexception_get(JSContext *ctx,
+                                               JSValueConst this_val)
+{
+    JSClassID class_id;
+    JSDOMExceptionData *s;
+
+    s = JS_GetAnyOpaque(this_val, &class_id);
+    if (class_id == JS_CLASS_QUOTA_EXCEEDED_ERROR)
+        return s;
+    return JS_GetOpaque2(ctx, this_val, JS_CLASS_DOM_EXCEPTION);
+}
+
 static JSValue js_domexception_constructor0(JSContext *ctx, JSValueConst new_target,
-                                            int argc, JSValueConst *argv,
+                                            JSClassID class_id, int argc, JSValueConst *argv,
                                             int backtrace_flags)
 {
     JSDOMExceptionData *s;
     JSValue obj, message, name;
 
-    obj = js_create_from_ctor(ctx, new_target, JS_CLASS_DOM_EXCEPTION);
+    obj = js_create_from_ctor(ctx, new_target, class_id);
     if (JS_IsException(obj))
         return JS_EXCEPTION;
     if (argc > 0 && !JS_IsUndefined(argv[0]))
@@ -64678,6 +64699,8 @@ static JSValue js_domexception_constructor0(JSContext *ctx, JSValueConst new_tar
     s->name = name;
     s->message = message;
     s->code = -1;
+    s->quota = -1;
+    s->requested = -1;
     JS_SetOpaqueInternal(obj, s);
     build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, backtrace_flags);
     return obj;
@@ -64695,7 +64718,8 @@ static JSValue js_domexception_constructor(JSContext *ctx, JSValueConst new_targ
 {
     if (JS_IsUndefined(new_target))
         return JS_ThrowTypeError(ctx, "constructor requires 'new'");
-    return js_domexception_constructor0(ctx, new_target, argc, argv,
+    return js_domexception_constructor0(ctx, new_target,
+                                        JS_CLASS_DOM_EXCEPTION, argc, argv,
                                         JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL);
 }
 
@@ -64705,7 +64729,7 @@ static JSValue js_domexception_getfield(JSContext *ctx, JSValueConst this_val,
     JSDOMExceptionData *s;
     JSValue *valp;
 
-    s = JS_GetOpaque2(ctx, this_val, JS_CLASS_DOM_EXCEPTION);
+    s = js_domexception_get(ctx, this_val);
     if (!s)
         return JS_EXCEPTION;
     valp = (void *)((char *)s + magic);
@@ -64719,7 +64743,7 @@ static JSValue js_domexception_get_code(JSContext *ctx, JSValueConst this_val)
     int i;
     size_t len;
 
-    s = JS_GetOpaque2(ctx, this_val, JS_CLASS_DOM_EXCEPTION);
+    s = js_domexception_get(ctx, this_val);
     if (!s)
         return JS_EXCEPTION;
     if (s->code == -1) {
@@ -64751,6 +64775,7 @@ static const JSCFunctionListEntry js_domexception_proto_funcs[] = {
 
 static const JSClassShortDef js_domexception_class_def[] = {
     { JS_ATOM_DOMException, js_domexception_finalizer, js_domexception_mark }, /* JS_CLASS_DOM_EXCEPTION */
+    { JS_ATOM_QuotaExceededError, js_domexception_finalizer, js_domexception_mark }, /* JS_CLASS_QUOTA_EXCEEDED_ERROR */
 };
 
 static JSValue JS_PRINTF_FORMAT_ATTR(3, 0)
@@ -64773,7 +64798,8 @@ js_make_domexception(JSContext *ctx, const char *name,
     }
     argv[0] = js_message;
     argv[1] = js_name;
-    obj = js_domexception_constructor0(ctx, JS_UNDEFINED, 2, argv, 0);
+    obj = js_domexception_constructor0(ctx, JS_UNDEFINED,
+                                       JS_CLASS_DOM_EXCEPTION, 2, argv, 0);
     JS_FreeValue(ctx, js_message);
     JS_FreeValue(ctx, js_name);
     return obj;
@@ -64803,12 +64829,176 @@ JSValue JS_PRINTF_FORMAT_ATTR(3, 4) JS_ThrowDOMException(JSContext *ctx, const c
     return JS_Throw(ctx, obj);
 }
 
+static JSValue js_quota_exceeded_error_new(JSContext *ctx,
+                                           JSValueConst new_target,
+                                           JSValueConst message,
+                                           double quota, double requested,
+                                           int backtrace_flags)
+{
+    JSDOMExceptionData *s;
+    JSValueConst argv[2];
+    JSValue obj, name;
+
+    if (!isfinite(quota) || !isfinite(requested))
+        return JS_ThrowTypeError(ctx, "quota and requested must be finite");
+    if (quota >= 0 && requested >= 0 && requested < quota)
+        return JS_ThrowRangeError(ctx, "requested is less than quota");
+    name = JS_AtomToString(ctx, JS_ATOM_QuotaExceededError);
+    if (JS_IsException(name))
+        return JS_EXCEPTION;
+    argv[0] = message;
+    argv[1] = name;
+    obj = js_domexception_constructor0(ctx, new_target,
+                                       JS_CLASS_QUOTA_EXCEEDED_ERROR, 2, argv,
+                                       backtrace_flags);
+    JS_FreeValue(ctx, name);
+    if (JS_IsException(obj))
+        return JS_EXCEPTION;
+    s = JS_GetOpaque(obj, JS_CLASS_QUOTA_EXCEEDED_ERROR);
+    s->quota = quota;
+    s->requested = requested;
+    return obj;
+}
+
+// leaves |*pval| untouched when the property is undefined
+static int js_quota_exceeded_error_get_option(JSContext *ctx, double *pval,
+                                              JSValueConst options, JSAtom prop)
+{
+    JSValue val;
+    double d;
+
+    val = JS_GetProperty(ctx, options, prop);
+    if (JS_IsException(val))
+        return -1;
+    if (JS_IsUndefined(val))
+        return 0;
+    if (JS_ToFloat64Free(ctx, &d, val))
+        return -1;
+    if (!isfinite(d)) {
+        JS_ThrowTypeErrorAtom(ctx, "%s must be finite", prop);
+        return -1;
+    }
+    *pval = d;
+    return 1;
+}
+
+static JSValue js_quota_exceeded_error_constructor(JSContext *ctx,
+                                                   JSValueConst new_target,
+                                                   int argc, JSValueConst *argv)
+{
+    JSValue message, obj;
+    double quota, requested;
+    int has_quota, has_requested;
+
+    quota = -1;
+    requested = -1;
+    has_quota = 0;
+    has_requested = 0;
+    if (argc > 0 && !JS_IsUndefined(argv[0]))
+        message = JS_ToString(ctx, argv[0]);
+    else
+        message = js_empty_string(ctx->rt);
+    if (JS_IsException(message))
+        return JS_EXCEPTION;
+    if (argc > 1 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1])) {
+        if (!JS_IsObject(argv[1])) {
+            JS_ThrowTypeErrorNotAnObject(ctx);
+            goto fail;
+        }
+        has_quota = js_quota_exceeded_error_get_option(ctx, &quota, argv[1],
+                                                       JS_ATOM_quota);
+        if (has_quota < 0)
+            goto fail;
+        has_requested = js_quota_exceeded_error_get_option(ctx, &requested,
+                                                           argv[1],
+                                                           JS_ATOM_requested);
+        if (has_requested < 0)
+            goto fail;
+    }
+    if ((has_quota && quota < 0) || (has_requested && requested < 0)) {
+        JS_ThrowRangeError(ctx, "quota and requested must not be negative");
+        goto fail;
+    }
+    obj = js_quota_exceeded_error_new(ctx, new_target, message, quota, requested,
+                                      JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL);
+    JS_FreeValue(ctx, message);
+    return obj;
+fail:
+    JS_FreeValue(ctx, message);
+    return JS_EXCEPTION;
+}
+
+static JSValue js_quota_exceeded_error_getfield(JSContext *ctx,
+                                                JSValueConst this_val, int magic)
+{
+    JSDOMExceptionData *s;
+    double d;
+
+    s = JS_GetOpaque2(ctx, this_val, JS_CLASS_QUOTA_EXCEEDED_ERROR);
+    if (!s)
+        return JS_EXCEPTION;
+    d = *(double *)((char *)s + magic);
+    if (d < 0)
+        return JS_NULL;
+    return js_number(d);
+}
+
+static const JSCFunctionListEntry js_quota_exceeded_error_proto_funcs[] = {
+    JS_CGETSET_MAGIC_DEF2(&builtin[JS_ATOM_quota], js_quota_exceeded_error_getfield, NULL,
+        offsetof(JSDOMExceptionData, quota), JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE ),
+    JS_CGETSET_MAGIC_DEF2(&builtin[JS_ATOM_requested], js_quota_exceeded_error_getfield, NULL,
+        offsetof(JSDOMExceptionData, requested), JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE ),
+    JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "QuotaExceededError", JS_PROP_CONFIGURABLE ),
+};
+
+static JSValue JS_PRINTF_FORMAT_ATTR(4, 0)
+js_make_quota_exceeded_error(JSContext *ctx, double quota, double requested,
+                             JS_PRINTF_FORMAT const char *fmt, va_list ap)
+{
+    JSValue obj, message;
+    char buf[256];
+
+    assert(JS_IsRegisteredClass(ctx->rt, JS_CLASS_QUOTA_EXCEEDED_ERROR));
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    message = JS_NewString(ctx, buf);
+    if (JS_IsException(message))
+        return JS_EXCEPTION;
+    obj = js_quota_exceeded_error_new(ctx, JS_UNDEFINED, message, quota,
+                                      requested, 0);
+    JS_FreeValue(ctx, message);
+    return obj;
+}
+
+JSValue JS_PRINTF_FORMAT_ATTR(4, 5) JS_NewQuotaExceededError(JSContext *ctx, double quota, double requested, JS_PRINTF_FORMAT const char *fmt, ...)
+{
+    JSValue obj;
+    va_list ap;
+
+    va_start(ap, fmt);
+    obj = js_make_quota_exceeded_error(ctx, quota, requested, fmt, ap);
+    va_end(ap);
+    return obj;
+}
+
+JSValue JS_PRINTF_FORMAT_ATTR(4, 5) JS_ThrowQuotaExceededError(JSContext *ctx, double quota, double requested, JS_PRINTF_FORMAT const char *fmt, ...)
+{
+    JSValue obj;
+    va_list ap;
+
+    va_start(ap, fmt);
+    obj = js_make_quota_exceeded_error(ctx, quota, requested, fmt, ap);
+    va_end(ap);
+    if (JS_IsException(obj))
+        return JS_EXCEPTION;
+    return JS_Throw(ctx, obj);
+}
+
 int JS_AddIntrinsicDOMException(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
     int i;
     JSAtom name;
-    JSValue ctor, proto;
+    JSValue ctor, proto, quota_ctor;
 
     if (!JS_IsRegisteredClass(rt, JS_CLASS_DOM_EXCEPTION)) {
         if (init_class_range(rt, js_domexception_class_def, JS_CLASS_DOM_EXCEPTION,
@@ -64830,6 +65020,19 @@ int JS_AddIntrinsicDOMException(JSContext *ctx)
                                JS_PROP_ENUMERABLE);
         JS_FreeAtom(ctx, name);
     }
+    quota_ctor = JS_NewCConstructor(ctx, JS_CLASS_QUOTA_EXCEEDED_ERROR,
+                                    "QuotaExceededError",
+                                    js_quota_exceeded_error_constructor, 0,
+                                    JS_CFUNC_constructor, 0, ctor, NULL, 0,
+                                    js_quota_exceeded_error_proto_funcs,
+                                    countof(js_quota_exceeded_error_proto_funcs),
+                                    0);
+    if (JS_IsException(quota_ctor)) {
+        JS_FreeValue(ctx, ctor);
+        JS_FreeValue(ctx, proto);
+        return -1;
+    }
+    JS_FreeValue(ctx, quota_ctor);
     JS_DefinePropertyValue(ctx, ctx->global_obj, JS_ATOM_DOMException, ctor,
                            JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
     set_value(ctx, &ctx->class_proto[JS_CLASS_DOM_EXCEPTION], proto);
