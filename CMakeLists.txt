@@ -323,6 +323,12 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "WASI")
 endif()
 endif()
 
+if (CMAKE_SYSTEM_NAME STREQUAL "NetBSD")
+    # malloc_usable_size is in libjemalloc
+    set(CMAKE_REQUIRED_LIBRARIES jemalloc)
+    list(APPEND qjs_libs jemalloc)
+endif()
+
 add_library(qjs ${qjs_sources})
 target_compile_definitions(qjs PRIVATE ${qjs_defines})
 target_include_directories(qjs PUBLIC
