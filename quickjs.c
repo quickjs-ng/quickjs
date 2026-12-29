@@ -31403,6 +31403,16 @@ typedef enum JSResolveResultEnum {
     JS_RESOLVE_RES_AMBIGUOUS,
 } JSResolveResultEnum;
 
+/* A namespace export resolves to the target module's namespace, even
+   when several intermediate modules re-export it under different names. */
+static JSModuleDef *js_export_binding_module(JSModuleDef *m, JSExportEntry *me)
+{
+    if (me->export_type == JS_EXPORT_TYPE_INDIRECT &&
+        me->local_name == JS_ATOM__star_)
+        return m->req_module_entries[me->u.req_module_idx].module;
+    return m;
+}
+
 static JSResolveResultEnum js_resolve_export1(JSContext *ctx,
                                               JSModuleDef **pmodule,
                                               JSExportEntry **pme,
@@ -31458,8 +31468,9 @@ static JSResolveResultEnum js_resolve_export1(JSContext *ctx,
                     return ret;
                 } else if (ret == JS_RESOLVE_RES_FOUND) {
                     if (*pme != NULL) {
-                        if (*pmodule != res_m ||
-                            res_me->local_name != (*pme)->local_name) {
+                        if (res_me->local_name != (*pme)->local_name ||
+                            js_export_binding_module(*pmodule, *pme) !=
+                            js_export_binding_module(res_m, res_me)) {
                             *pmodule = NULL;
                             *pme = NULL;
                             return JS_RESOLVE_RES_AMBIGUOUS;
@@ -37610,11 +37621,11 @@ static int add_module_variables(JSContext *ctx, JSFunctionDef *fd)
                                         me->local_name);
                 return -1;
             }
-            /* ResolveExport follows an imported binding to its original
-               module. Otherwise two star paths to the same binding can
-               appear ambiguous. Namespace imports keep their local cell. */
-            if (fd->closure_var[idx].closure_type == JS_CLOSURE_MODULE_IMPORT) {
-                int j = fd->closure_var[idx].var_idx;
+            /* Both named and namespace imports refer to the original
+               module. Namespace imports use local cells, so look them up
+               by their closure index as well. */
+            int j = fd->closure_var[idx].var_idx;
+            if (j < m->import_entries_count && m->import_entries[j].var_idx == idx) {
                 JSAtom imported = JS_DupAtom(ctx, m->import_entries[j].import_name);
                 JS_FreeAtom(ctx, me->local_name);
                 me->local_name = imported;
