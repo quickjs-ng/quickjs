@@ -285,6 +285,17 @@ function test_array()
     assert(err && a.toString() === "1,2,3,4");
 }
 
+function test_array_length_compaction()
+{
+    // Insert out of order to force a slow array, then truncate across holes.
+    var a = [];
+    for (let i = 8; i >= 0; i--)
+        a[i] = i;
+    a.length = 11;
+    a.length = 0;
+    assert(Reflect.ownKeys(a), ["length"]);
+}
+
 function test_string()
 {
     var a;
@@ -1391,6 +1402,7 @@ test();
 test_function();
 test_enum();
 test_array();
+test_array_length_compaction();
 test_string();
 test_rope();
 test_math();
