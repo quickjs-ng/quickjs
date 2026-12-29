@@ -3467,6 +3467,42 @@ static void napi(void)
     assert(1 == napi_finalizer_calls);
 }
 
+static void napi_buffer_finalizer(napi_env env, void *data, void *hint)
+{
+    napi_ref *ref = hint;
+
+    assert(data == go_baton);
+    assert(napi_ok == napi_delete_reference(env, *ref));
+    napi_finalizer_calls++;
+}
+
+static napi_value napi_init_buffer(napi_env env, napi_value exports)
+{
+    static napi_ref ref;
+    napi_value buffer;
+
+    assert(napi_ok == napi_create_external_arraybuffer(env, go_baton,
+                       sizeof(go_baton), napi_buffer_finalizer, &ref, &buffer));
+    assert(napi_ok == napi_create_reference(env, buffer, 1, &ref));
+    return exports;
+}
+
+static void napi_retained_buffer(void)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    napi_finalizer_calls = 0;
+    JSValue exports = JS_NewNapiAddon(ctx, napi_init_buffer);
+    assert(JS_IsObject(exports));
+    JS_FreeValue(ctx, exports);
+    assert(0 == napi_finalizer_calls);
+    JS_FreeContext(ctx);
+    assert(1 == napi_finalizer_calls);
+    assert(!JS_IsJobPending(rt));
+    JS_FreeRuntime(rt);
+    assert(1 == napi_finalizer_calls);
+}
+
 static napi_value napi_hello(napi_env env, napi_callback_info info)
 {
     napi_value result;
@@ -3605,6 +3641,7 @@ int main(void)
     embedder_clocks();
     napi();
 #ifdef QJS_ENABLE_NAPI
+    napi_retained_buffer();
     napi_context_lifetime();
 #endif
     return 0;
