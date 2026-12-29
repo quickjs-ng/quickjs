@@ -66282,8 +66282,12 @@ static void js_napi_free_context(JSContext *ctx)
     // an embedder can free a context from a class finalizer but addon
     // finalizers must not run inside the garbage collector. The envs
     // then stay around until js_napi_free_runtime()
-    if (rt->gc_phase == JS_GC_PHASE_NONE)
+    if (rt->gc_phase == JS_GC_PHASE_NONE) {
+        // The pending exception is shared by all contexts in the runtime.
+        JSValue saved_exception = JS_GetException(ctx);
         js_napi_free_envs(rt, ctx);
+        JS_Throw(ctx, saved_exception);
+    }
 }
 
 static void js_napi_free_runtime(JSRuntime *rt)

@@ -3510,8 +3510,15 @@ static void napi_context_lifetime(void)
     assert(42 == v);
     JS_ComputeMemoryUsage(rt, &during);
     napi_finalizer_calls = 0;
+    // The addon's finalizer must leave the other context's exception alone.
+    JSValue error = JS_NewError(ctx);
+    JS_Throw(ctx, JS_DupValue(ctx, error));
     JS_FreeContext(ctx2);
     assert(1 == napi_finalizer_calls);
+    JSValue exception = JS_GetException(ctx);
+    assert(JS_IsSameValue(ctx, error, exception));
+    JS_FreeValue(ctx, exception);
+    JS_FreeValue(ctx, error);
     ret = eval(ctx, "try { f() } catch (e) { e instanceof TypeError }");
     assert(JS_IsBool(ret) && JS_VALUE_GET_BOOL(ret));
     ret = eval(ctx, "delete globalThis.addon; delete globalThis.f");
