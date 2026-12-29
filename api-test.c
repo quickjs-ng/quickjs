@@ -3352,8 +3352,12 @@ static int napi_finalizer_calls;
 static void napi_finalizer(napi_env env, void *data, void *hint)
 {
     napi_value v;
+    bool pending;
     assert(data == (void *)go_baton);
+    assert(napi_ok == napi_is_exception_pending(env, &pending));
+    assert(!pending);
     assert(napi_ok == napi_create_object(env, &v));
+    assert(napi_ok == napi_throw(env, v));
     napi_finalizer_calls++;
 }
 
