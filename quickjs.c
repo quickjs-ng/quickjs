@@ -31403,8 +31403,8 @@ typedef enum JSResolveResultEnum {
     JS_RESOLVE_RES_AMBIGUOUS,
 } JSResolveResultEnum;
 
-/* A namespace export resolves to the target module's namespace, even
-   when several intermediate modules re-export it under different names. */
+// A namespace export resolves to the target module's namespace, even
+// when several intermediate modules re-export it under different names.
 static JSModuleDef *js_export_binding_module(JSModuleDef *m, JSExportEntry *me)
 {
     if (me->export_type == JS_EXPORT_TYPE_INDIRECT &&
@@ -37621,9 +37621,9 @@ static int add_module_variables(JSContext *ctx, JSFunctionDef *fd)
                                         me->local_name);
                 return -1;
             }
-            /* Both named and namespace imports refer to the original
-               module. Namespace imports use local cells, so look them up
-               by their closure index as well. */
+            // Both named and namespace imports refer to the original
+            // module. Namespace imports use local cells, so look them up
+            // by their closure index as well.
             int j = fd->closure_var[idx].var_idx;
             if (j < m->import_entries_count && m->import_entries[j].var_idx == idx) {
                 JSAtom imported = JS_DupAtom(ctx, m->import_entries[j].import_name);
