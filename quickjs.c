@@ -6749,7 +6749,7 @@ JSValue JS_NewObjectFrom(JSContext *ctx, int count, const JSAtom *props,
             goto fail;
     return obj;
 fail:
-    for (/*empty*/; i < count; i++)
+    while (++i < count)
         JS_FreeValue(ctx, values[i]);
     JS_FreeValue(ctx, obj);
     return JS_EXCEPTION;
