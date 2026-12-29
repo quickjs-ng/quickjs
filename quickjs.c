@@ -66220,7 +66220,8 @@ static int js_napi_finalize_env(napi_env env)
 
 static void js_napi_free_envs(JSRuntime *rt, JSContext *ctx)
 {
-    struct list_head *el, *el1, *el2, *el3;
+    struct list_head *el, *el1;
+    NapiRetained *r;
     napi_finalize cb;
     JSJobEntry *job;
     napi_env env;
@@ -66258,8 +66259,9 @@ static void js_napi_free_envs(JSRuntime *rt, JSContext *ctx)
             env = list_entry(el, struct napi_env__, link);
             if (ctx && ctx != env->ctx)
                 continue;
-            list_for_each_safe(el2, el3, &env->retained) {
-                js_napi_clear_retained(list_entry(el2, NapiRetained, link));
+            while (!list_empty(&env->retained)) {
+                r = list_entry(env->retained.next, NapiRetained, link);
+                js_napi_clear_retained(r);
                 n++;
             }
         }
