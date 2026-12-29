@@ -37610,6 +37610,18 @@ static int add_module_variables(JSContext *ctx, JSFunctionDef *fd)
                                         me->local_name);
                 return -1;
             }
+            /* ResolveExport follows an imported binding to its original
+               module. Otherwise two star paths to the same binding can
+               appear ambiguous. Namespace imports keep their local cell. */
+            if (fd->closure_var[idx].closure_type == JS_CLOSURE_MODULE_IMPORT) {
+                int j = fd->closure_var[idx].var_idx;
+                JSAtom imported = JS_DupAtom(ctx, m->import_entries[j].import_name);
+                JS_FreeAtom(ctx, me->local_name);
+                me->local_name = imported;
+                me->export_type = JS_EXPORT_TYPE_INDIRECT;
+                me->u.req_module_idx = m->import_entries[j].req_module_idx;
+                continue;
+            }
             me->u.local.var_idx = idx;
         }
     }
