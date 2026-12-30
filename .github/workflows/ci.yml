@@ -717,6 +717,40 @@ jobs:
           ./build/hello
           ./build/hello_module
 
+  wasm:
+    runs-on: ubuntu-latest
+    name: wasm (${{ matrix.config.name }})
+    env:
+      ASAN_OPTIONS: halt_on_error=1
+      MSAN_OPTIONS: halt_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - { name: asan+ubsan, args: QJS_ENABLE_ASAN=ON QJS_ENABLE_UBSAN=ON, runTest262: true }
+          - { name: msan, args: QJS_ENABLE_MSAN=ON CC=clang }
+    steps:
+      - uses: actions/checkout@v7
+      - name: build
+        run: |
+          make BUILD_TYPE=RelWithDebInfo QJS_ENABLE_WASM=ON ${{ matrix.config.args }}
+      - name: test
+        run: |
+          make test
+      - name: test 262
+        if: ${{ matrix.config.runTest262 }}
+        run: |
+          git submodule update --init --checkout --depth 1 test262
+          make test262
+      - name: test wasm spec
+        run: |
+          git submodule update --init --checkout --depth 1 wasm-spec
+          make wasm-spec
+      - name: test api
+        run: |
+          ./build/api-test
+
 
   meson:
     runs-on: ${{ matrix.platform }}

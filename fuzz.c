@@ -5,6 +5,7 @@
 #include "libregexp.c"
 #include "libunicode.c"
 #include "dtoa.c"
+#include "quickjs-wasm.c"
 
 #include <stdint.h>
 #include <stdlib.h>

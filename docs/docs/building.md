@@ -54,6 +54,21 @@ Compile with `-DQJS_DISABLE_OS_CLOCK` when the platform has no usable
 then supplies the time through the `JSRuntimeOptions` callbacks; see
 the developer guide.
 
+## WebAssembly
+
+Support for [WebAssembly](https://webassembly.org/) is off by default.
+Enable it with the `QJS_ENABLE_WASM` CMake option:
+
+```bash
+make QJS_ENABLE_WASM=ON
+```
+
+With meson the option is `-Dwasm=true`. For an amalgamated build, compile
+quickjs-amalgam.c with `-DQJS_ENABLE_WASM`.
+
+`JS_NewContext()` then adds the `WebAssembly` global object. A context
+made with `JS_NewContextRaw()` gets it from `JS_AddIntrinsicWebAssembly()`.
+
 ## Node-API
 
 Support for [Node-API](https://nodejs.org/api/n-api.html) addons is

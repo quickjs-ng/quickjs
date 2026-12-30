@@ -3542,6 +3542,118 @@ static void napi(void)
 }
 #endif // QJS_ENABLE_NAPI
 
+static void webassembly_intrinsic(void)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue ret;
+
+#ifdef QJS_ENABLE_WASM
+    ret = eval(ctx, "typeof WebAssembly === 'object'");
+    assert(JS_IsBool(ret));
+    assert(JS_ToBool(ctx, ret));
+    JS_FreeContext(ctx);
+    ctx = JS_NewContextRaw(rt);
+    assert(0 == JS_AddIntrinsicBaseObjects(ctx));
+    assert(0 == JS_AddIntrinsicEval(ctx));
+    ret = eval(ctx, "typeof WebAssembly === 'undefined'");
+    assert(JS_IsBool(ret));
+    assert(JS_ToBool(ctx, ret));
+    assert(0 == JS_AddIntrinsicWebAssembly(ctx));
+    ret = eval(ctx, "typeof WebAssembly === 'object'");
+#else
+    assert(-1 == JS_AddIntrinsicWebAssembly(ctx));
+    ret = JS_GetException(ctx);
+    assert(JS_IsError(ret));
+    JS_FreeValue(ctx, ret);
+    ret = eval(ctx, "typeof WebAssembly === 'undefined'");
+#endif
+    assert(JS_IsBool(ret));
+    assert(JS_ToBool(ctx, ret));
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+static void webassembly_interrupts(void)
+{
+#ifdef QJS_ENABLE_WASM
+    // (memory 1)
+    // (func $r (export "r") (param i32)
+    //   (if (local.get 0)
+    //     (then
+    //       (call $r (i32.sub (local.get 0) (i32.const 1)))
+    //       (call $r (i32.sub (local.get 0) (i32.const 1))))))
+    // (func (export "fill") (param i32)
+    //   (loop
+    //     (memory.fill (i32.const 0) (i32.const 0) (i32.const 65536))
+    //     (br_if 0 (local.tee 0 (i32.sub (local.get 0) (i32.const 1))))))
+    // (func (export "spin")
+    //   (loop (br 0)))
+    //
+    // (func $g (param i32)
+    //   (local.set 0 (i32.eqz ... (local.get 0))))
+    // (func (export "big") (param i32) (local i32)
+    //   (loop
+    //     (local.set 1 (i32.eqz ... (local.get 1)))
+    //     (br_if 0 (local.tee 0 (i32.sub (local.get 0) (i32.const 1))))))
+    // (func (export "calls") (param i32)
+    //   (loop
+    //     (call $g (local.get 0))
+    //     (br_if 0 (local.tee 0 (i32.sub (local.get 0) (i32.const 1))))))
+    static const char setup_code[] =
+        "Object.assign(globalThis, new WebAssembly.Instance("
+        "  new WebAssembly.Module(new Uint8Array(["
+        "    0,0x61,0x73,0x6D,1,0,0,0,1,8,2,0x60,1,0x7F,0,0x60,0,0,3,4,3,0,0,"
+        "    1,5,3,1,0,1,7,0x13,3,1,0x72,0,0,4,0x66,0x69,0x6C,0x6C,0,1,4,"
+        "    0x73,0x70,0x69,0x6E,0,2,0x0A,0x39,3,0x15,0,0x20,0,4,0x40,0x20,0,"
+        "    0x41,1,0x6B,0x10,0,0x20,0,0x41,1,0x6B,0x10,0,0x0B,0x0B,0x19,0,3,"
+        "    0x40,0x41,0,0x41,0,0x41,0x80,0x80,4,0xFC,0x0B,0,0x20,0,0x41,1,"
+        "    0x6B,0x22,0,0x0D,0,0x0B,0x0B,7,0,3,0x40,0x0C,0,0x0B,0x0B"
+        "  ]))).exports);"
+        "const eqz = Array(8192).fill(0x45);"
+        "Object.assign(globalThis, new WebAssembly.Instance("
+        "  new WebAssembly.Module(new Uint8Array(["
+        "    0,0x61,0x73,0x6D,1,0,0,0,1,5,1,0x60,1,0x7F,0,3,4,3,0,0,0,7,0x0F,"
+        "    2,3,0x62,0x69,0x67,0,1,5,0x63,0x61,0x6C,0x6C,0x73,0,2,0x0A,0xB2,"
+        "    0x80,1,3,0x86,0x40,0,0x20,0,...eqz,0x21,0,0x0B,0x94,0x40,1,1,"
+        "    0x7F,3,0x40,0x20,1,...eqz,0x21,1,0x20,0,0x41,1,0x6B,0x22,0,0x0D,"
+        "    0,0x0B,0x0B,0x12,0,3,0x40,0x20,0,0x10,0,0x20,0,0x41,1,0x6B,0x22,"
+        "    0,0x0D,0,0x0B,0x0B"
+        "  ]))).exports)";
+    static const char *const tests[] = {
+        // the catch must not see the interrupt
+        "try { spin() } catch (e) {}",
+        // code without long-running loops must not run unchecked either
+        "r(20)",        // no loops, two million calls
+        "fill(5000)",   // too few iterations for the loop alone
+        // nor long stretches of code without loops or calls
+        "big(5000)",    // 8192 instructions in the loop
+        "calls(5000)",  // 8192 instructions in the callee
+    };
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue ret;
+    int time;
+    size_t i;
+
+    ret = eval(ctx, setup_code);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    JS_SetInterruptHandler(rt, timeout_interrupt_handler, &time);
+    for (i = 0; i < countof(tests); i++) {
+        time = 0;
+        ret = eval(ctx, tests[i]);
+        assert(time > MAX_TIME);
+        assert(JS_IsException(ret));
+        ret = JS_GetException(ctx);
+        assert(JS_IsUncatchableError(ret));
+        JS_FreeValue(ctx, ret);
+    }
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+#endif
+}
+
 int main(void)
 {
     cfunctions();
@@ -3607,5 +3719,7 @@ int main(void)
 #ifdef QJS_ENABLE_NAPI
     napi_context_lifetime();
 #endif
+    webassembly_intrinsic();
+    webassembly_interrupts();
     return 0;
 }
