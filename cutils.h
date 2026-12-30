@@ -36,6 +36,7 @@
 #include <mach-o/dyld.h>
 #endif
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <inttypes.h>
@@ -115,9 +116,6 @@ extern "C" {
 #  define __maybe_unused __attribute__((unused))
 #endif
 
-#ifndef offsetof
-#define offsetof(type, field) ((size_t) &((type *)0)->field)
-#endif
 #ifndef countof
 #define countof(x) (sizeof(x) / sizeof((x)[0]))
 #ifndef endof
