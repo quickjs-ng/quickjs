@@ -10790,7 +10790,14 @@ static no_inline __exception int convert_fast_array_to_array(JSContext *ctx,
     return 0;
 }
 
-static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
+static inline bool should_compact_properties(const JSShape *sh)
+{
+    return sh->deleted_prop_count >= 8 &&
+           sh->deleted_prop_count >= ((unsigned)sh->prop_count / 2);
+}
+
+static int delete_property_internal(JSContext *ctx, JSObject *p, JSAtom atom,
+                                    bool compact)
 {
     JSShape *sh;
     JSShapeProperty *pr, *lpr, *prop;
@@ -10834,11 +10841,8 @@ static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
             pr->atom = JS_ATOM_NULL;
             pr1->u.value = JS_UNDEFINED;
 
-            /* compact the properties if too many deleted properties */
-            if (sh->deleted_prop_count >= 8 &&
-                sh->deleted_prop_count >= ((unsigned)sh->prop_count / 2)) {
+            if (should_compact_properties(sh) && compact)
                 compact_properties(ctx, p);
-            }
             return true;
         }
         lpr = pr;
@@ -10869,6 +10873,11 @@ static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
     }
     /* not found */
     return true;
+}
+
+static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
+{
+    return delete_property_internal(ctx, p, atom, true);
 }
 
 static int call_setter(JSContext *ctx, JSObject *setter,
@@ -10963,19 +10972,19 @@ static int set_array_length(JSContext *ctx, JSObject *p, JSValue val,
                     }
                 }
 
-                for(i = 0, pr = get_shape_prop(sh); i < sh->prop_count;
-                    i++, pr++) {
+                // Keep property slots stable until the scan is complete.
+                for (i = 0; i < sh->prop_count; i++) {
+                    pr = &get_shape_prop(sh)[i];
                     if (pr->atom != JS_ATOM_NULL &&
-                        JS_AtomIsArrayIndex(ctx, &idx, pr->atom)) {
-                        if (idx >= cur_len) {
-                            /* remove the property */
-                            delete_property(ctx, p, pr->atom);
-                            /* WARNING: the shape may have been modified */
-                            sh = p->shape;
-                            pr = &get_shape_prop(sh)[i];
-                        }
+                        JS_AtomIsArrayIndex(ctx, &idx, pr->atom) &&
+                        idx >= cur_len) {
+                        if (delete_property_internal(ctx, p, pr->atom, false) < 0)
+                            return -1;
+                        sh = p->shape;
                     }
                 }
+                if (should_compact_properties(sh))
+                    compact_properties(ctx, p);
             }
         } else {
             cur_len = len;
