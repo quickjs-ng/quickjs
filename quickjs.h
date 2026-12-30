@@ -222,8 +222,8 @@ enum {
 //   caller must *not* call JS_FreeValue
 #if defined(JS_CHECK_JSVALUE)
 
-typedef struct JSValue *JSValue;
-typedef const struct JSValue *JSValueConst;
+typedef struct JSValueOpaque *JSValue;
+typedef const struct JSValueOpaque *JSValueConst;
 
 #define JS_MKVAL(tag, val)       ((JSValue)((tag) | (intptr_t)(val) << 4))
 #define JS_MKPTR(tag, ptr)       ((JSValue)((tag) | (intptr_t)(ptr)))
