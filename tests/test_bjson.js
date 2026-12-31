@@ -313,6 +313,30 @@ function bjson_test_truncated_bigint()
     }
 }
 
+function bjson_test_non_canonical_bigint()
+{
+    // header of a serialized 0n, minus its zero length byte
+    var hdr = new Uint8Array(bjson.write(0n));
+    hdr = hdr.slice(0, hdr.length - 1);
+    hdr[1] = hdr[2] = hdr[3] = hdr[4] = 0xFF; // disable checksum
+    // little-endian two's complement encodings with redundant sign bytes
+    var tests = [
+        [[0, 0, 0, 0, 0, 0, 0, 0], 0n],
+        [[1, 0, 0, 0, 0, 0, 0, 0], 1n],
+        [[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], -1n],
+        [[0, 0, 0, 0x80, 0, 0, 0, 0], 2n ** 31n],
+        [[0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0], 2n ** 32n],
+        [[0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], -(2n ** 32n)],
+    ];
+    for (var [bytes, expected] of tests) {
+        var buf = new Uint8Array([...hdr, bytes.length, ...bytes]).buffer;
+        var r = bjson.read(buf, 0, buf.byteLength);
+        assert(r, expected);
+        assert(String(r), String(expected));
+        assert(new Set([expected]).has(r));
+    }
+}
+
 function bjson_test_atom()
 {
     var o = {return:1, with:2, Map:3}; // Map tests LEB128 encoding
@@ -361,6 +385,7 @@ function bjson_test_all()
     bjson_test_csum();
     bjson_test_atom();
     bjson_test_truncated_bigint();
+    bjson_test_non_canonical_bigint();
 }
 
 bjson_test_all();
