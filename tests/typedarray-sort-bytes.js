@@ -10,6 +10,8 @@ for (const Ctor of [Int8Array, Uint8Array, Uint8ClampedArray]) {
         view[i] = min + 255 - (i >> 1);
 
     const copy = view.toSorted();
+    assert(copy.constructor === Ctor);
+    assert(copy.buffer !== view.buffer);
     for (let i = 0; i < view.length; i++) {
         assert(copy[i], min + (i >> 1));
         assert(view[i], min + 255 - (i >> 1));
@@ -23,6 +25,20 @@ for (const Ctor of [Int8Array, Uint8Array, Uint8ClampedArray]) {
     view.sort((a, b) => b - a);
     for (let i = 0; i < view.length; i++)
         assert(view[i], min + 255 - (i >> 1));
+}
+
+// Sparse signed values on either side of the counting sort cutoff.
+for (const len of [255, 256, 257]) {
+    const a = new Int8Array(len);
+    a[0] = 127;
+    a[len - 2] = -1;
+    a[len - 1] = -128;
+    a.sort();
+    assert(a[0], -128);
+    assert(a[1], -1);
+    for (let i = 2; i < len - 1; i++)
+        assert(a[i], 0);
+    assert(a[len - 1], 127);
 }
 
 // A single value can occur more than 65535 times.
