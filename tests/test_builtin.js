@@ -283,6 +283,23 @@ function test_array()
         err = true;
     }
     assert(err && a.toString() === "1,2,3,4");
+
+    a = [0, 0, 0, 0];
+    a.length = 2;
+    Object.defineProperty(a, "length", { writable: false });
+    Function("a", "a[2] = 'x'")(a);
+    assert(a.length, 2, "read-only array length");
+    assert(!a.hasOwnProperty(2), true, "read-only length append");
+
+    err = false;
+    try {
+        (function() { "use strict"; a[2] = "y"; })();
+    } catch (e) {
+        err = e instanceof TypeError;
+    }
+    assert(err, true, "strict read-only length append");
+    assert(a.length, 2, "strict read-only array length");
+    assert(!a.hasOwnProperty(2), true, "strict read-only length append");
 }
 
 function test_string()
