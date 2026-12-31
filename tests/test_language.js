@@ -754,6 +754,14 @@ function test_optional_chaining()
     assert((a?.b)().c, 42);
 
     assert((a?.["b"])().c, 42);
+
+    // optional call of an identifier inside a with statement
+    a = { f() { return this; }, g: null };
+    with (a) {
+        assert(f?.(), a);
+        assert(g?.(), undefined);
+        assert(z?.().b, undefined);
+    }
 }
 
 function test_parse_semicolon()
