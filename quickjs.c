@@ -62397,6 +62397,7 @@ enum { TA_BYTE_SORT_THRESHOLD = 256 };
 static no_inline void js_typed_array_sort_bytes(uint8_t *data, int len,
                                                 bool is_signed)
 {
+    // Each count fits in uint32_t because QuickJS limits ArrayBuffers to INT32_MAX bytes.
     uint32_t counts[256] = { 0 };
     int i, first;
 
