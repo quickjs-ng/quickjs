@@ -70153,10 +70153,11 @@ static void *js_napi_free_external_arraybuffer(JSRuntime *rt, void *opaque,
                                                void *ptr, size_t size)
 {
     NapiExternal *e = opaque;
-    // refuse transfer() to a different length, the addon owns |ptr|
+    // QuickJS owns the backing store only when the addon supplied NULL.
     if (size)
-        return NULL;
-    e->data = ptr;
+        return e->data ? NULL : js_realloc_rt(rt, ptr, size);
+    if (!e->data)
+        js_free_rt(rt, ptr);
     js_napi_defer_finalizer(rt, e);
     return NULL;
 }
@@ -70168,31 +70169,36 @@ napi_status napi_create_external_arraybuffer(napi_env env, void *external_data,
                                              void *finalize_hint,
                                              napi_value *result)
 {
-    if (!env || !result)
+    if (!env || !result || (!external_data && byte_length))
         return js_napi_err(env, napi_invalid_arg);
     JSContext *ctx = env->ctx;
-    JSReallocArrayBufferDataFunc *free_func;
+    napi_status status;
     NapiExternal *e;
     JSValue obj;
 
     e = NULL;
-    free_func = NULL;
     if (finalize_cb) {
         e = js_napi_alloc_external(env, external_data, finalize_cb,
                                    finalize_hint);
         if (!e)
             return js_napi_err(env, napi_pending_exception);
-        free_func = js_napi_free_external_arraybuffer;
     }
     obj = JS_NewArrayBuffer(ctx, external_data, byte_length, /*max_len*/0,
-                            free_func, e, /*is_shared*/false);
-    if (JS_IsException(obj)) {
+                            NULL, NULL, /*is_shared*/false);
+    status = js_root(env, result, obj);
+    if (status != napi_ok) {
         js_free(ctx, e);
-        return js_napi_err(env, napi_pending_exception);
+        return status;
     }
-    if (e)
+    if (e) {
+        // JS_NewArrayBuffer installs its own allocator for NULL data.
+        // Attach the finalizer once the buffer has been rooted.
+        JSArrayBuffer *abuf = JS_GetOpaque(obj, JS_CLASS_ARRAY_BUFFER);
+        abuf->opaque = e;
+        abuf->realloc_func = js_napi_free_external_arraybuffer;
         env->ref_count++;
-    return js_root(env, result, obj);
+    }
+    return napi_ok;
 }
 
 NAPI_EXTERN

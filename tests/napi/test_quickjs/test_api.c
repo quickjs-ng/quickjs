@@ -385,6 +385,29 @@ static napi_value external_buffer(napi_env env, napi_callback_info info)
     return result;
 }
 
+static void finalize_empty_buffer(napi_env env, void *data, void *hint)
+{
+    if (data != NULL || hint != &finalizer_calls)
+        abort();
+    finalizer_calls++;
+}
+
+static napi_value empty_external_buffer(napi_env env, napi_callback_info info)
+{
+    napi_value result;
+    napi_status status;
+
+    status = napi_create_external_arraybuffer(env, NULL, 1,
+                                              finalize_empty_buffer,
+                                              &finalizer_calls, &result);
+    NAPI_ASSERT(env, status == napi_invalid_arg, "missing backing store");
+    NAPI_CALL(env, napi_create_external_arraybuffer(env, NULL, 0,
+                                                    finalize_empty_buffer,
+                                                    &finalizer_calls, &result));
+    finalizers++;
+    return result;
+}
+
 static napi_value finalizer_calls_(napi_env env, napi_callback_info info)
 {
     napi_value result;
@@ -468,6 +491,7 @@ static napi_value init(napi_env env, napi_value exports)
         DECLARE_NAPI_PROPERTY("finalizedCount", finalized_count),
         DECLARE_NAPI_PROPERTY("onFinalize", on_finalize),
         DECLARE_NAPI_PROPERTY("externalBuffer", external_buffer),
+        DECLARE_NAPI_PROPERTY("emptyExternalBuffer", empty_external_buffer),
         DECLARE_NAPI_PROPERTY("finalizerCalls", finalizer_calls_),
         DECLARE_NAPI_PROPERTY("abort", abort_),
         DECLARE_NAPI_PROPERTY("dataviewInfo", dataview_info),
