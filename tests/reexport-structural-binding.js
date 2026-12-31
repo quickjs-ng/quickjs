@@ -1,0 +1,13 @@
+import { assert } from "./assert.js";
+import { value, ns, local, alias } from "./reexport-structural-binding.js";
+import * as ambiguous from "./fixture_star_ambiguous.js";
+export * from "./fixture_star_direct.js";
+export * from "./fixture_star_complex.js";
+assert(value, 42);
+assert(ns.value, 42);
+assert(local, 17);
+assert(alias, 17);
+assert(Object.hasOwn(ambiguous, "value"), false);
+assert(Object.hasOwn(ambiguous, "ns"), false);
+import * as cAmbiguous from './fixture_star_c_ambiguous.js';
+assert(Object.hasOwn(cAmbiguous, 'c_value'), false);

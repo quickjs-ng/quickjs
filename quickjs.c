@@ -31403,14 +31403,24 @@ typedef enum JSResolveResultEnum {
     JS_RESOLVE_RES_AMBIGUOUS,
 } JSResolveResultEnum;
 
-// A namespace export resolves to the target module's namespace, even
-// when several intermediate modules re-export it under different names.
-static JSModuleDef *js_export_binding_module(JSModuleDef *m, JSExportEntry *me)
+/* ResolveExport identifies a binding by its module and binding name.
+   Local exports identify the actual variable slot; a namespace export
+   identifies the requested Module Record, not the intermediate exporter. */
+static bool js_same_resolved_binding(JSModuleDef *a, JSExportEntry *ae,
+                                     JSModuleDef *b, JSExportEntry *be)
 {
-    if (me->export_type == JS_EXPORT_TYPE_INDIRECT &&
-        me->local_name == JS_ATOM__star_)
-        return m->req_module_entries[me->u.req_module_idx].module;
-    return m;
+    if (ae->export_type != be->export_type)
+        return false;
+    if (ae->export_type == JS_EXPORT_TYPE_INDIRECT) {
+        assert(ae->local_name == JS_ATOM__star_ && be->local_name == JS_ATOM__star_);
+        return a->req_module_entries[ae->u.req_module_idx].module ==
+               b->req_module_entries[be->u.req_module_idx].module;
+    }
+    if (a != b)
+        return false;
+    if (a->init_func)
+        return ae == be;
+    return ae->u.local.var_idx == be->u.local.var_idx;
 }
 
 static JSResolveResultEnum js_resolve_export1(JSContext *ctx,
@@ -31468,9 +31478,7 @@ static JSResolveResultEnum js_resolve_export1(JSContext *ctx,
                     return ret;
                 } else if (ret == JS_RESOLVE_RES_FOUND) {
                     if (*pme != NULL) {
-                        if (res_me->local_name != (*pme)->local_name ||
-                            js_export_binding_module(*pmodule, *pme) !=
-                            js_export_binding_module(res_m, res_me)) {
+                        if (!js_same_resolved_binding(*pmodule, *pme, res_m, res_me)) {
                             *pmodule = NULL;
                             *pme = NULL;
                             return JS_RESOLVE_RES_AMBIGUOUS;
@@ -37621,11 +37629,15 @@ static int add_module_variables(JSContext *ctx, JSFunctionDef *fd)
                                         me->local_name);
                 return -1;
             }
-            // Both named and namespace imports refer to the original
-            // module. Namespace imports use local cells, so look them up
-            // by their closure index as well.
-            int j = fd->closure_var[idx].var_idx;
-            if (j < m->import_entries_count && m->import_entries[j].var_idx == idx) {
+            /* An export of an imported binding is an indirect export.
+               Use the import's closure slot, not an unrelated declaration
+               index (namespace imports also use module declaration cells). */
+            int j;
+            for (j = 0; j < m->import_entries_count; j++) {
+                if (m->import_entries[j].var_idx == idx)
+                    break;
+            }
+            if (j < m->import_entries_count) {
                 JSAtom imported = JS_DupAtom(ctx, m->import_entries[j].import_name);
                 JS_FreeAtom(ctx, me->local_name);
                 me->local_name = imported;
