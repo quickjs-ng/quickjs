@@ -63,6 +63,25 @@ runTests(0, undefined, [
   () => {
     // Value should be GC'd because there is only a weak ref
     assert.strictEqual(test_reference.referenceValue, undefined);
+    assert.strictEqual(test_reference.incrementRefcount(), 0);
+    assert.strictEqual(test_reference.incrementRefcount(), 0);
+    assert.strictEqual(test_reference.referenceValue, undefined);
+    assert.throws(() => test_reference.decrementRefcount());
+    assert.strictEqual(test_reference.finalizeCount, 1);
+    test_reference.deleteReference();
+  },
+
+  'Promote a live weak reference',
+  () => {
+    const value = test_reference.createExternalWithFinalize();
+    test_reference.createReference(value, 0);
+    assert.strictEqual(test_reference.incrementRefcount(), 1);
+  },
+  () => {
+    assert.strictEqual(test_reference.finalizeCount, 0);
+    assert.strictEqual(test_reference.decrementRefcount(), 0);
+  },
+  () => {
     assert.strictEqual(test_reference.finalizeCount, 1);
     test_reference.deleteReference();
   },
