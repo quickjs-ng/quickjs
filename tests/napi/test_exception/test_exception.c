@@ -38,6 +38,25 @@ napi_value allowException(napi_env env, napi_callback_info info) {
   return NULL;
 }
 
+static napi_value callWithPendingException(napi_env env,
+                                           napi_callback_info info) {
+  size_t argc = 2;
+  napi_value args[2], global, result;
+  NAPI_CALL(env, napi_get_cb_info(env, info, &argc, args, NULL, NULL));
+  NAPI_CALL(env, napi_get_global(env, &global));
+  NAPI_CALL(env, napi_throw(env, args[0]));
+
+  napi_status status = napi_call_function(env, global, args[1], 0, NULL, NULL);
+  NAPI_ASSERT(env, status == napi_pending_exception, "napi_call_function");
+  status = napi_new_instance(env, args[1], 0, NULL, &result);
+  NAPI_ASSERT(env, status == napi_pending_exception, "napi_new_instance");
+  // A pending exception takes precedence over argument validation.
+  status = napi_call_function(env, global, NULL, 0, NULL, NULL);
+  NAPI_ASSERT(env, status == napi_pending_exception, "missing function");
+  NAPI_CALL(env, napi_get_and_clear_last_exception(env, &result));
+  return result;
+}
+
 napi_value wasPending(napi_env env, napi_callback_info info) {
   napi_value result;
   NAPI_CALL(env, napi_get_boolean(env, exceptionWasPending, &result));
@@ -49,6 +68,7 @@ napi_value Init(napi_env env, napi_value exports) {
   napi_property_descriptor descriptors[] = {
     DECLARE_NAPI_PROPERTY("returnException", returnException),
     DECLARE_NAPI_PROPERTY("allowException", allowException),
+    DECLARE_NAPI_PROPERTY("callWithPendingException", callWithPendingException),
     DECLARE_NAPI_PROPERTY("wasPending", wasPending),
   };
 
