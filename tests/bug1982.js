@@ -27,3 +27,14 @@ import {assert} from "./assert.js"
     assert(!Object.hasOwn(rest, "y"))
     assert(rest[key], 3)
 }
+
+{
+    const source = [1, 2]
+    const target = {
+        set 0(value) {
+            source.length = 1
+        },
+    }
+    Object.assign(target, source)
+    assert(!Object.hasOwn(target, 1))
+}
