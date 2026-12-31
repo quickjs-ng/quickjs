@@ -38,3 +38,15 @@ import {assert} from "./assert.js"
     Object.assign(target, source)
     assert(!Object.hasOwn(target, 1))
 }
+
+{
+    const source = {x: 1}
+    Object.defineProperty(source, "y", {value: 2, configurable: true})
+    const target = {
+        set x(value) {
+            Object.defineProperty(source, "y", {enumerable: true})
+        },
+    }
+    Object.assign(target, source)
+    assert(target.y, 2)
+}

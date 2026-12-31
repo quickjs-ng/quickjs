@@ -17961,7 +17961,7 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
     uint32_t i, tab_atom_count;
     JSObject *p;
     JSObject *pexcl = NULL;
-    int ret;
+    int ret, flags;
 
     if (JS_VALUE_GET_TAG(source) != JS_TAG_OBJECT)
         return 0;
@@ -17971,8 +17971,20 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
 
     p = JS_VALUE_GET_OBJ(source);
 
-    if (JS_GetOwnPropertyNamesInternal(ctx, &tab_atom, &tab_atom_count, p,
-                                       JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK))
+    flags = JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK;
+    // Only filter up front if neither reading nor writing can run user code.
+    if (!setprop && !p->is_exotic) {
+        JSShape *sh = p->shape;
+        JSShapeProperty *prs = get_shape_prop(sh);
+
+        for (i = 0; i < sh->prop_count; i++) {
+            if (prs[i].flags & JS_PROP_TMASK)
+                break;
+        }
+        if (i == sh->prop_count)
+            flags |= JS_GPN_ENUM_ONLY;
+    }
+    if (JS_GetOwnPropertyNamesInternal(ctx, &tab_atom, &tab_atom_count, p, flags))
         return -1;
 
     for (i = 0; i < tab_atom_count; i++) {
