@@ -3456,6 +3456,12 @@ static napi_value napi_init(napi_env env, napi_value exports)
         assert(JS_IsUninitialized(JS_GetException(ctx)));
     }
     {
+        // Leave the promise pending to exercise deferred cleanup at teardown.
+        napi_deferred deferred;
+        napi_value promise;
+        assert(napi_ok == napi_create_promise(env, &deferred, &promise));
+    }
+    {
         // still alive when the context is freed
         napi_value global, obj;
         assert(napi_ok == napi_get_global(env, &global));

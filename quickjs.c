@@ -68048,7 +68048,7 @@ static NapiRetained *js_napi_retain(napi_env env)
     return r;
 }
 
-static void js_napi_clear_retained(NapiRetained *r)
+static void js_napi_reset_retained(NapiRetained *r)
 {
     list_del(&r->link);
     init_list_head(&r->link);
@@ -68060,8 +68060,18 @@ static void js_napi_clear_retained(NapiRetained *r)
 
 static void js_napi_release(NapiRetained *r)
 {
-    js_napi_clear_retained(r);
+    js_napi_reset_retained(r);
     js_free_rt(r->rt, r);
+}
+
+static void js_napi_clear_retained(NapiRetained *r)
+{
+    // Only a deferred has a reject function. An addon can still delete
+    // a napi_ref from a late ArrayBuffer finalizer.
+    if (!JS_IsUndefined(r->v[1]))
+        js_napi_release(r);
+    else
+        js_napi_reset_retained(r);
 }
 
 static napi_env js_napi_new_env(JSContext *ctx)
@@ -70418,18 +70428,20 @@ napi_status napi_create_promise(napi_env env, napi_deferred *deferred,
         return js_napi_err(env, napi_invalid_arg);
     JSContext *ctx = env->ctx;
     NapiRetained *r;
+    napi_status status;
     JSValue p;
 
     r = js_napi_retain(env);
     if (!r)
         return js_napi_err(env, napi_pending_exception);
     p = JS_NewPromiseCapability(ctx, r->v);
-    if (JS_IsException(p)) {
+    status = js_root(env, promise, p);
+    if (status != napi_ok) {
         js_napi_release(r);
-        return js_napi_err(env, napi_pending_exception);
+        return status;
     }
     *deferred = r;
-    return js_root(env, promise, p);
+    return napi_ok;
 }
 
 static napi_status js_napi_conclude_deferred(napi_env env,
