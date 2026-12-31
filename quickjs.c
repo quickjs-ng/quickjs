@@ -17961,9 +17961,7 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
     uint32_t i, tab_atom_count;
     JSObject *p;
     JSObject *pexcl = NULL;
-    int ret, gpn_flags;
-    int desc_flags;
-    bool is_enumerable;
+    int ret;
 
     if (JS_VALUE_GET_TAG(source) != JS_TAG_OBJECT)
         return 0;
@@ -17973,46 +17971,48 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
 
     p = JS_VALUE_GET_OBJ(source);
 
-    gpn_flags = JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK | JS_GPN_ENUM_ONLY;
-    if (p->is_exotic) {
-        const JSClassExoticMethods *em = ctx->rt->class_array[p->class_id].exotic;
-        /* cannot use JS_GPN_ENUM_ONLY with e.g. proxies because it
-           introduces a visible change */
-        if (em && em->get_own_property_names) {
-            gpn_flags &= ~JS_GPN_ENUM_ONLY;
-        }
-    }
     if (JS_GetOwnPropertyNamesInternal(ctx, &tab_atom, &tab_atom_count, p,
-                                       gpn_flags))
+                                       JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK))
         return -1;
 
     for (i = 0; i < tab_atom_count; i++) {
+        JSAtom atom = tab_atom[i].atom;
+        JSShapeProperty *prs;
+        JSProperty *pr;
+
         if (pexcl) {
-            ret = JS_GetOwnPropertyInternal(ctx, NULL, pexcl, tab_atom[i].atom);
+            ret = JS_GetOwnPropertyInternal(ctx, NULL, pexcl, atom);
             if (ret) {
                 if (ret < 0)
                     goto exception;
                 continue;
             }
         }
-        if (!(gpn_flags & JS_GPN_ENUM_ONLY)) {
-            /* test if the property is enumerable */
-            ret = JS_GetOwnPropertyFlagsInternal(ctx, &desc_flags, p, tab_atom[i].atom);
+        // An earlier getter or target setter may have changed this property.
+        prs = find_own_property(&pr, p, atom);
+        if (likely(prs && !(prs->flags & JS_PROP_TMASK))) {
+            if (!(prs->flags & JS_PROP_ENUMERABLE))
+                continue;
+            val = js_dup(pr->u.value);
+        } else if (p->fast_array && __JS_AtomIsTaggedInt(atom)) {
+            if (!js_get_fast_array_element(ctx, p, __JS_AtomToUInt32(atom), &val))
+                continue;
+        } else {
+            int desc_flags;
+
+            ret = JS_GetOwnPropertyFlagsInternal(ctx, &desc_flags, p, atom);
             if (ret < 0)
                 goto exception;
-            if (!ret)
+            if (!ret || !(desc_flags & JS_PROP_ENUMERABLE))
                 continue;
-            is_enumerable = (desc_flags & JS_PROP_ENUMERABLE) != 0;
-            if (!is_enumerable)
-                continue;
+            val = JS_GetProperty(ctx, source, atom);
         }
-        val = JS_GetProperty(ctx, source, tab_atom[i].atom);
         if (JS_IsException(val))
             goto exception;
         if (setprop)
-            ret = JS_SetProperty(ctx, target, tab_atom[i].atom, val);
+            ret = JS_SetProperty(ctx, target, atom, val);
         else
-            ret = JS_DefinePropertyValue(ctx, target, tab_atom[i].atom, val,
+            ret = JS_DefinePropertyValue(ctx, target, atom, val,
                                          JS_PROP_C_W_E);
         if (ret < 0)
             goto exception;
