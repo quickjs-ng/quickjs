@@ -3478,6 +3478,7 @@ static void napi_buffer_finalizer(napi_env env, void *data, void *hint)
 
 static napi_value napi_init_buffer(napi_env env, napi_value exports)
 {
+    // The finalizer reads ref through its hint after this function returns.
     static napi_ref ref;
     napi_value buffer;
 

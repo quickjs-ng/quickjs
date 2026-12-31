@@ -66238,7 +66238,8 @@ static void js_napi_free_envs(JSRuntime *rt, JSContext *ctx)
         }
         if (n > 0)
             continue;
-        // like in node, instance data goes last
+        // Run instance data finalizers before releasing retained values
+        // so they can still use the addon's references.
         list_for_each(el, &rt->napi_envs) {
             env = list_entry(el, struct napi_env__, link);
             if (ctx && ctx != env->ctx)
