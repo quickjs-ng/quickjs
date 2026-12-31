@@ -276,6 +276,21 @@ function bjson_test_fuzz()
     }
 }
 
+function bjson_test_duplicate_key_reference()
+{
+    // {0: {}, 0: 0, 1: <ref 1>} and Map {null => {}, null => 0, undefined => <ref 1>}
+    var corpus = [
+        [29, 255, 255, 255, 255, 0, 8, 3, 1, 8, 0, 1, 5, 0, 3, 20, 1],
+        [29, 255, 255, 255, 255, 0, 21, 3, 1, 8, 0, 1, 5, 0, 2, 20, 1],
+    ];
+    for (var bytes of corpus) {
+        var buf = new Uint8Array(bytes).buffer;
+        var r = bjson.read(buf, 0, buf.byteLength, bjson.READ_OBJ_REFERENCE);
+        var v = r instanceof Map ? r.get(undefined) : r[1];
+        assert(typeof v, "object");
+    }
+}
+
 function bjson_test_csum()
 {
     var buf = bjson.write("fortytwo");
@@ -358,6 +373,7 @@ function bjson_test_all()
     bjson_test_symbol();
     bjson_test_bytecode();
     bjson_test_fuzz();
+    bjson_test_duplicate_key_reference();
     bjson_test_csum();
     bjson_test_atom();
     bjson_test_truncated_bigint();
