@@ -1364,6 +1364,17 @@ static int eval_buf(JSContext *ctx, const char *buf, size_t buf_len,
     ret_promise = ((eval_flags & JS_EVAL_TYPE_MODULE) != 0);
     tls->async_done = 0; /* counter of "Test262:AsyncTestComplete" messages */
 
+    if (local) {
+        JSValue s = JS_NewString(ctx, filename);
+        if (JS_IsException(s))
+            return -1;
+        JSValue g = JS_GetGlobalObject(ctx);
+        ret = JS_SetPropertyStr(ctx, g, "__filename", s);
+        JS_FreeValue(ctx, g);
+        if (ret < 0)
+            return -1;
+    }
+
     start = get_clock_ms();
     res_val = JS_Eval(ctx, buf, buf_len, filename, eval_flags);
 
