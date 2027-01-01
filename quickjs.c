@@ -62392,6 +62392,30 @@ static int js_TA_cmp_generic(const void *a, const void *b, void *opaque) {
     return cmp;
 }
 
+enum { TA_BYTE_SORT_THRESHOLD = 256 };
+
+static no_inline void js_typed_array_sort_bytes(uint8_t *data, int len,
+                                                bool is_signed)
+{
+    // Each count fits in uint32_t because QuickJS limits ArrayBuffers to INT32_MAX bytes.
+    uint32_t counts[256] = { 0 };
+    int i, first;
+
+    for (i = 0; i < len; i++)
+        counts[data[i]]++;
+
+    // For Int8Array, emit the negative values (0x80..0xff) first.
+    first = is_signed ? 128 : 0;
+    for (i = 0; i < 256; i++) {
+        int value = (first + i) & 255;
+        uint32_t n = counts[value];
+        if (n) {
+            memset(data, value, n);
+            data += n;
+        }
+    }
+}
+
 static JSValue js_typed_array_sort(JSContext *ctx, JSValueConst this_val,
                                    int argc, JSValueConst *argv)
 {
@@ -62533,6 +62557,11 @@ static JSValue js_typed_array_sort(JSContext *ctx, JSValueConst this_val,
             js_free(ctx, array_tmp);
         done:
             js_free(ctx, array_idx);
+        } else if (elt_size == 1 && len >= TA_BYTE_SORT_THRESHOLD &&
+                   !p->u.typed_array->buffer->u.array_buffer->shared &&
+                   !js_check_stack_overflow(ctx->rt, 256 * sizeof(uint32_t))) {
+            js_typed_array_sort_bytes(p->u.array.u.uint8_ptr, len,
+                                      p->class_id == JS_CLASS_INT8_ARRAY);
         } else {
             rqsort(p->u.array.u.ptr, len, elt_size, cmpfun, &tsc);
             if (tsc.exception)
