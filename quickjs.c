@@ -68395,7 +68395,8 @@ static int js_napi_finalize_env(napi_env env)
 
 static void js_napi_free_envs(JSRuntime *rt, JSContext *ctx)
 {
-    struct list_head *el, *el1, *el2, *el3;
+    struct list_head *el, *el1;
+    NapiRetained *r;
     napi_finalize cb;
     JSJobEntry *job;
     napi_env env;
@@ -68412,7 +68413,8 @@ static void js_napi_free_envs(JSRuntime *rt, JSContext *ctx)
         }
         if (n > 0)
             continue;
-        // like in node, instance data goes last
+        // Run instance data finalizers before releasing retained values
+        // so they can still use the addon's references.
         list_for_each(el, &rt->napi_envs) {
             env = list_entry(el, struct napi_env__, link);
             if (ctx && ctx != env->ctx)
@@ -68424,6 +68426,20 @@ static void js_napi_free_envs(JSRuntime *rt, JSContext *ctx)
             js_napi_call_finalizer(env, cb, env->data, env->finalize_hint);
             JS_FreeValue(env->ctx, JS_GetException(env->ctx));
             n++;
+        }
+        if (n > 0)
+            continue;
+        // Dropping a retained value can queue an external ArrayBuffer
+        // finalizer, possibly for another env. Drain those callbacks too.
+        list_for_each(el, &rt->napi_envs) {
+            env = list_entry(el, struct napi_env__, link);
+            if (ctx && ctx != env->ctx)
+                continue;
+            while (!list_empty(&env->retained)) {
+                r = list_entry(env->retained.next, NapiRetained, link);
+                js_napi_clear_retained(r);
+                n++;
+            }
         }
     } while (n > 0);
     // jobs don't keep their context alive
@@ -68440,9 +68456,6 @@ static void js_napi_free_envs(JSRuntime *rt, JSContext *ctx)
         env = list_entry(el, struct napi_env__, link);
         if (ctx && ctx != env->ctx)
             continue;
-        // the addon may never delete them, don't leak the values
-        list_for_each_safe(el2, el3, &env->retained)
-            js_napi_clear_retained(list_entry(el2, NapiRetained, link));
         list_del(&env->link);
         js_free_context(env->ctx);
         env->ctx = NULL;
