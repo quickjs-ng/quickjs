@@ -31461,6 +31461,26 @@ typedef enum JSResolveResultEnum {
     JS_RESOLVE_RES_AMBIGUOUS,
 } JSResolveResultEnum;
 
+/* ResolveExport identifies a binding by its module and binding name.
+   Local exports identify the actual variable slot; a namespace export
+   identifies the requested Module Record, not the intermediate exporter. */
+static bool js_same_resolved_binding(JSModuleDef *a, JSExportEntry *ae,
+                                     JSModuleDef *b, JSExportEntry *be)
+{
+    if (ae->export_type != be->export_type)
+        return false;
+    if (ae->export_type == JS_EXPORT_TYPE_INDIRECT) {
+        assert(ae->local_name == JS_ATOM__star_ && be->local_name == JS_ATOM__star_);
+        return a->req_module_entries[ae->u.req_module_idx].module ==
+               b->req_module_entries[be->u.req_module_idx].module;
+    }
+    if (a != b)
+        return false;
+    if (a->init_func)
+        return ae == be;
+    return ae->u.local.var_idx == be->u.local.var_idx;
+}
+
 static JSResolveResultEnum js_resolve_export1(JSContext *ctx,
                                               JSModuleDef **pmodule,
                                               JSExportEntry **pme,
@@ -31516,8 +31536,7 @@ static JSResolveResultEnum js_resolve_export1(JSContext *ctx,
                     return ret;
                 } else if (ret == JS_RESOLVE_RES_FOUND) {
                     if (*pme != NULL) {
-                        if (*pmodule != res_m ||
-                            res_me->local_name != (*pme)->local_name) {
+                        if (!js_same_resolved_binding(*pmodule, *pme, res_m, res_me)) {
                             *pmodule = NULL;
                             *pme = NULL;
                             return JS_RESOLVE_RES_AMBIGUOUS;
@@ -37667,6 +37686,22 @@ static int add_module_variables(JSContext *ctx, JSFunctionDef *fd)
                 JS_ThrowSyntaxErrorAtom(ctx, "exported variable '%s' does not exist",
                                         me->local_name);
                 return -1;
+            }
+            /* An export of an imported binding is an indirect export.
+               Use the import's closure slot, not an unrelated declaration
+               index (namespace imports also use module declaration cells). */
+            int j;
+            for (j = 0; j < m->import_entries_count; j++) {
+                if (m->import_entries[j].var_idx == idx)
+                    break;
+            }
+            if (j < m->import_entries_count) {
+                JSAtom imported = JS_DupAtom(ctx, m->import_entries[j].import_name);
+                JS_FreeAtom(ctx, me->local_name);
+                me->local_name = imported;
+                me->export_type = JS_EXPORT_TYPE_INDIRECT;
+                me->u.req_module_idx = m->import_entries[j].req_module_idx;
+                continue;
             }
             me->u.local.var_idx = idx;
         }
