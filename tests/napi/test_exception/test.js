@@ -4,6 +4,17 @@ const test_exception = napi(`./test_exception.${ext}`);
 const theError = new Error('Some error');
 
 {
+  let calls = 0;
+  function callback() {
+    calls++;
+    throw new Error('second exception');
+  }
+  const error = test_exception.callWithPendingException(theError, callback);
+  assert.strictEqual(calls, 0);
+  assert.strictEqual(error, theError);
+}
+
+{
   const throwTheError = () => { throw theError; };
 
   // Test that the native side successfully captures the exception

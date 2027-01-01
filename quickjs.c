@@ -69829,10 +69829,16 @@ static napi_status js_napi_call(napi_env env, napi_value recv, napi_value func,
                                 size_t argc, const napi_value *argv,
                                 napi_value *result, bool construct)
 {
+    if (!env)
+        return js_napi_err(env, napi_invalid_arg);
     JSContext *ctx = env->ctx;
     JSValue args_s[16], *args, rval;
     size_t i;
 
+    if (JS_HasException(ctx))
+        return js_napi_err(env, napi_pending_exception);
+    if (!func || (construct ? !result : !recv))
+        return js_napi_err(env, napi_invalid_arg);
     if (argc > 0 && !argv)
         return js_napi_err(env, napi_invalid_arg);
     if (!JS_IsFunction(ctx, func->v))
@@ -69869,8 +69875,6 @@ napi_status napi_call_function(napi_env env, napi_value recv, napi_value func,
                                size_t argc, const napi_value *argv,
                                napi_value *result)
 {
-    if (!env || !recv || !func)
-        return js_napi_err(env, napi_invalid_arg);
     return js_napi_call(env, recv, func, argc, argv, result,
                         /*construct*/false);
 }
@@ -69880,8 +69884,6 @@ napi_status napi_new_instance(napi_env env, napi_value constructor,
                               size_t argc, const napi_value *argv,
                               napi_value *result)
 {
-    if (!env || !constructor || !result)
-        return js_napi_err(env, napi_invalid_arg);
     return js_napi_call(env, NULL, constructor, argc, argv, result,
                         /*construct*/true);
 }
