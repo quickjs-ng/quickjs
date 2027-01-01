@@ -280,6 +280,32 @@ assert.deepStrictEqual(addon.propertyKeys(), ["caf\xE9", "caf\xE9", "caf\xE9"])
     assert.strictEqual(addon.finalizerCalls(), before + 3)
 }
 
+{
+    const before = addon.finalizerCalls()
+    let ab = addon.emptyExternalBuffer()
+    assert.strictEqual(ab.byteLength, 0)
+    assert.strictEqual(addon.isDetached(ab), false)
+    addon.detach(ab)
+    assert.strictEqual(addon.isDetached(ab), true)
+    await null
+    assert.strictEqual(addon.finalizerCalls(), before + 1)
+    ab = addon.emptyExternalBuffer().transfer()
+    assert.strictEqual(ab.byteLength, 0)
+    await null
+    assert.strictEqual(addon.finalizerCalls(), before + 2)
+    ab = addon.emptyExternalBuffer().transfer(16)
+    assert.strictEqual(ab.byteLength, 16)
+    assert.strictEqual(new Uint8Array(ab)[0], 0)
+    gc()
+    await null
+    assert.strictEqual(addon.finalizerCalls(), before + 2)
+    ab = null
+    addon.emptyExternalBuffer()
+    gc()
+    await null
+    assert.strictEqual(addon.finalizerCalls(), before + 4)
+}
+
 // napi_get_dataview_info() on buffers that shrink or go away
 {
     const rab = new ArrayBuffer(16, {maxByteLength: 32})
@@ -307,6 +333,7 @@ assert.deepStrictEqual(addon.propertyKeys(), ["caf\xE9", "caf\xE9", "caf\xE9"])
     globalThis.wrapped = {}
     addon.wrap(globalThis.wrapped, 1)
     globalThis.buffer = addon.externalBuffer()
+    globalThis.emptyBuffer = addon.emptyExternalBuffer()
     globalThis.alive = {}
     addon.onFinalize(globalThis.alive, () => {
         // finalized before |alive| and no longer wrapped
