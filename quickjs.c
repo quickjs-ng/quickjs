@@ -70128,6 +70128,12 @@ napi_status napi_reference_ref(napi_env env, napi_ref ref, uint32_t *result)
 
     if (ref->count == 0) {
         v = js_weakref_get(ref->v[0]);
+        if (JS_IsUndefined(v)) {
+            // A collected target cannot be made strong again.
+            if (result)
+                *result = 0;
+            return js_napi_err(env, napi_ok);
+        }
         JS_FreeValue(ctx, ref->v[0]);
         ref->v[0] = v;
     }
