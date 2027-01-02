@@ -1377,7 +1377,8 @@ void find_run_type(TableEntry *te, CCInfo *tab, int code)
             te->ext_len = 3;
         } else if (ci->u_len == 2 && ci->l_len == 0 && ci->f_len == 1) {
             // U+FB05 LATIN SMALL LIGATURE LONG S T
-            assert(code == 0xFB05);
+            // U+1DF95 LATIN SMALL LIGATURE LONG S WITH DESCENDER S (Unicode 18)
+            assert(code == 0xFB05 || code == 0x1DF95);
             te->len = 1;
             te->type = RUN_TYPE_UF_EXT2;
             te->ext_data[0] = ci->u_data[0];
