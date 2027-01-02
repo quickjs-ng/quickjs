@@ -10790,7 +10790,14 @@ static no_inline __exception int convert_fast_array_to_array(JSContext *ctx,
     return 0;
 }
 
-static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
+static inline bool should_compact_properties(const JSShape *sh)
+{
+    return sh->deleted_prop_count >= 8 &&
+           sh->deleted_prop_count >= ((unsigned)sh->prop_count / 2);
+}
+
+static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom,
+                           bool compact)
 {
     JSShape *sh;
     JSShapeProperty *pr, *lpr, *prop;
@@ -10834,11 +10841,8 @@ static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
             pr->atom = JS_ATOM_NULL;
             pr1->u.value = JS_UNDEFINED;
 
-            /* compact the properties if too many deleted properties */
-            if (sh->deleted_prop_count >= 8 &&
-                sh->deleted_prop_count >= ((unsigned)sh->prop_count / 2)) {
+            if (should_compact_properties(sh) && compact)
                 compact_properties(ctx, p);
-            }
             return true;
         }
         lpr = pr;
@@ -10938,7 +10942,7 @@ static int set_array_length(JSContext *ctx, JSObject *p, JSValue val,
                 /* faster to iterate */
                 while (cur_len > len) {
                     atom = JS_NewAtomUInt32(ctx, cur_len - 1);
-                    ret = delete_property(ctx, p, atom);
+                    ret = delete_property(ctx, p, atom, true);
                     JS_FreeAtom(ctx, atom);
                     if (unlikely(!ret)) {
                         /* unlikely case: property is not
@@ -10963,19 +10967,19 @@ static int set_array_length(JSContext *ctx, JSObject *p, JSValue val,
                     }
                 }
 
-                for(i = 0, pr = get_shape_prop(sh); i < sh->prop_count;
-                    i++, pr++) {
+                // Keep property slots stable until the scan is complete.
+                for (i = 0; i < sh->prop_count; i++) {
+                    pr = &get_shape_prop(sh)[i];
                     if (pr->atom != JS_ATOM_NULL &&
-                        JS_AtomIsArrayIndex(ctx, &idx, pr->atom)) {
-                        if (idx >= cur_len) {
-                            /* remove the property */
-                            delete_property(ctx, p, pr->atom);
-                            /* WARNING: the shape may have been modified */
-                            sh = p->shape;
-                            pr = &get_shape_prop(sh)[i];
-                        }
+                        JS_AtomIsArrayIndex(ctx, &idx, pr->atom) &&
+                        idx >= cur_len) {
+                        if (delete_property(ctx, p, pr->atom, /*compact*/false) < 0)
+                            return -1;
+                        sh = p->shape;
                     }
                 }
+                if (should_compact_properties(sh))
+                    compact_properties(ctx, p);
             }
         } else {
             cur_len = len;
@@ -12460,7 +12464,7 @@ static int JS_DeleteGlobalVar(JSContext *ctx, JSAtom prop)
     if (find_own_property(&pr, p, prop))
         return false; /* lexical variables cannot be deleted */
     p = JS_VALUE_GET_OBJ(ctx->global_obj);
-    return delete_property(ctx, p, prop);
+    return delete_property(ctx, p, prop, true);
 }
 
 /* return -1, false or true. return false if not configurable or
@@ -12476,7 +12480,7 @@ int JS_DeleteProperty(JSContext *ctx, JSValueConst obj, JSAtom prop, int flags)
     if (JS_IsException(obj1))
         return -1;
     p = JS_VALUE_GET_OBJ(obj1);
-    res = delete_property(ctx, p, prop);
+    res = delete_property(ctx, p, prop, true);
     JS_FreeValue(ctx, obj1);
     if (res != false)
         return res;
@@ -70029,7 +70033,7 @@ napi_status napi_remove_wrap(napi_env env, napi_value js_object, void **result)
         *result = e->data;
     e->cb = NULL; // no finalizer call after removal
     if (delete_property(ctx, JS_VALUE_GET_OBJ(js_object->v),
-                        ctx->rt->napi_wrap_atom) <= 0)
+                        ctx->rt->napi_wrap_atom, true) <= 0)
         return js_napi_err(env, napi_generic_failure);
     return js_napi_err(env, napi_ok);
 }

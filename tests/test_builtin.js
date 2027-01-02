@@ -285,6 +285,51 @@ function test_array()
     assert(err && a.toString() === "1,2,3,4");
 }
 
+function test_array_length_compaction()
+{
+    // Insert out of order to force a slow array, then truncate across holes.
+    var a = [];
+    for (let i = 8; i >= 0; i--)
+        a[i] = i;
+    a.length = 11;
+    a.length = 0;
+    assert(Reflect.ownKeys(a), ["length"]);
+
+    // Truncate a sparse array without reading its accessor.
+    a = [0, 1];
+    Object.defineProperty(a, 2, {
+        get() { throw new Error("unexpected read"); },
+        configurable: true,
+    });
+    for (let i = 3; i < 40; i++)
+        a[i] = i;
+    delete a[5];
+    a.length = 36;
+    assert(Object.hasOwn(a, 5), false);
+    assert(a[35], 35);
+    assert(Object.hasOwn(a, 36), false);
+    a.length = 1000;
+    a.length = 2;
+    assert(a.length, 2);
+    assert(Reflect.ownKeys(a), ["0", "1", "length"]);
+    assert(a[1], 1);
+
+    // Stop at the highest non-configurable index, even after compaction.
+    a = [];
+    for (let i = 39; i >= 0; i--)
+        a[i] = i;
+    Object.defineProperty(a, 7, { configurable: false });
+    Object.defineProperty(a, 13, { configurable: false });
+    a.extra = 42;
+    a.length = 1000;
+    assert(Reflect.defineProperty(a, "length", { value: 0, writable: false }), false);
+    assert(a.length, 14);
+    assert(Object.getOwnPropertyDescriptor(a, "length").writable, false);
+    for (let i = 0; i < 40; i++)
+        assert(Object.hasOwn(a, i), i < 14);
+    assert(a.extra, 42);
+}
+
 function test_string()
 {
     var a;
@@ -1391,6 +1436,7 @@ test();
 test_function();
 test_enum();
 test_array();
+test_array_length_compaction();
 test_string();
 test_rope();
 test_math();
