@@ -414,6 +414,10 @@ function test_string()
 
     assert("abc".padStart(Infinity, ""), "abc");
 
+    // must not create a string longer than 2**30 - 1
+    a = "a".repeat(2**20);
+    assertThrows(RangeError, () => a.concat(...Array(1024).fill(a)));
+
     assert(qjs.getStringKind("xyzzy".slice(1)),
            /*JS_STRING_KIND_NORMAL*/0);
     assert(qjs.getStringKind("xyzzy".repeat(512).slice(1)),
